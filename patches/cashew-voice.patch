@@ -81,7 +81,7 @@ index 7ff9796..941142e 100644
  				PROVISIONING_PROFILE_SPECIFIER = "";
  				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
 diff --git a/budget/ios/Runner/AppDelegate.swift b/budget/ios/Runner/AppDelegate.swift
-index 9580440..420adf2 100644
+index 9580440..1558307 100644
 --- a/budget/ios/Runner/AppDelegate.swift
 +++ b/budget/ios/Runner/AppDelegate.swift
 @@ -2,6 +2,9 @@ import UIKit
@@ -106,7 +106,7 @@ index 9580440..420adf2 100644
      // Retrieve the link from parameters
      if let url = AppLinks.shared.getLink(launchOptions: launchOptions) {
        // We have a link, propagate it to your Flutter app or not
-@@ -29,4 +37,223 @@ import app_links
+@@ -29,4 +37,230 @@ import app_links
      
      return super.application(application, didFinishLaunchingWithOptions: launchOptions)
    }
@@ -117,6 +117,13 @@ index 9580440..420adf2 100644
 +    if url.scheme?.lowercased() == "cashewvoice" {
 +      AppLinks.shared.handleLink(url: url)
 +      return true
++    }
++    // Link khác (vd. nút "Open" của AltStore): chỉ chuyển cho plugin khi Firebase đã
++    // khởi tạo, không thì firebase_auth gọi FIRAuth và app văng.
++    let sel = NSSelectorFromString("defaultApp")
++    if let fir = NSClassFromString("FIRApp") as AnyObject?, fir.responds(to: sel),
++       fir.perform(sel)?.takeUnretainedValue() == nil {
++      return false
 +    }
 +    return super.application(app, open: url, options: options)
 +  }
