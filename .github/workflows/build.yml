@@ -1,0 +1,70 @@
+name: Build iPhone app
+
+on:
+  push:
+    branches: [main]
+    paths: ['patches/**', '.github/workflows/build.yml', 'scripts/**']
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: 'Ghi chú cho bản mới'
+        required: false
+
+permissions:
+  contents: write
+
+concurrency: build
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lấy mã Cashew gốc + áp bản vá
+        run: |
+          mkdir src && cd src
+          git init -q && git remote add origin https://github.com/jameskokoska/cashew.git
+          git fetch -q --depth 1 origin 9cfbe50c16d95429891d44faf5f2c77a3abdb93b
+          git checkout -q FETCH_HEAD
+          git apply ../patches/cashew-voice.patch
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.19.6'
+          channel: stable
+          cache: true
+
+      - name: Build IPA (chưa ký, AltStore tự ký)
+        working-directory: src/budget
+        run: |
+          BUILD=$((416 + GITHUB_RUN_NUMBER))
+          echo "BUILD=$BUILD" >> "$GITHUB_ENV"
+          xcodebuild -version
+          flutter pub get
+          (cd ios && pod install --repo-update)
+          flutter build ios --release --no-codesign --build-name=5.4.3 --build-number=$BUILD
+          rm -rf Payload && mkdir Payload
+          cp -R build/ios/iphoneos/Runner.app Payload/
+          zip -qry "$GITHUB_WORKSPACE/CashewVoice.ipa" Payload
+          cp Payload/Runner.app/Info.plist "$GITHUB_WORKSPACE/Info.plist"
+
+      - name: Tạo release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.notes || github.event.head_commit.message || 'Bản mới' }}
+        run: gh release create "b$BUILD" CashewVoice.ipa --title "Cashew $BUILD" --notes "$NOTES"
+
+      - name: Cập nhật nguồn AltStore
+        env:
+          NOTES: ${{ inputs.notes || github.event.head_commit.message || 'Bản mới' }}
+        run: |
+          python3 scripts/update_source.py altstore.json Info.plist CashewVoice.ipa \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/b$BUILD/CashewVoice.ipa" \
+            "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/icon.png" "$NOTES"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add altstore.json
+          git commit -m "Nguồn AltStore: bản $BUILD [skip ci]"
+          git pull --rebase -q && git push

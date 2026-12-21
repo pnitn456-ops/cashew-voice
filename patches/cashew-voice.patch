@@ -1,0 +1,2454 @@
+diff --git a/budget/ios/Podfile b/budget/ios/Podfile
+index d97f17e..08a979d 100644
+--- a/budget/ios/Podfile
++++ b/budget/ios/Podfile
+@@ -1,5 +1,5 @@
+ # Uncomment this line to define a global platform for your project
+-# platform :ios, '12.0'
++platform :ios, '13.0'
+ 
+ # CocoaPods analytics sends network stats synchronously affecting flutter build latency.
+ ENV['COCOAPODS_DISABLE_STATS'] = 'true'
+@@ -38,7 +38,39 @@ target 'Runner' do
+ end
+ 
+ post_install do |installer|
++  # Xcode 26: cho phép include kiểu cũ của firebase_auth, tắt explicit modules cho Runner
++  installer.aggregate_targets.each do |at|
++    at.user_project.native_targets.each do |t|
++      t.build_configurations.each do |config|
++        config.build_settings['CLANG_ALLOW_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES'] = 'YES'
++        config.build_settings['SWIFT_ENABLE_EXPLICIT_MODULES'] = 'NO'
++        config.build_settings['CLANG_ENABLE_EXPLICIT_MODULES'] = 'NO'
++      end
++    end
++    at.user_project.save
++  end
+   installer.pods_project.targets.each do |target|
+     flutter_additional_ios_build_settings(target)
++    # Xcode mới không còn hỗ trợ iOS < 13
++    target.build_configurations.each do |config|
++      config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '13.0'
++      config.build_settings['CLANG_ALLOW_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES'] = 'YES'
++      if ['gRPC-Core', 'gRPC-C++'].include?(target.name)
++        flag = '-Wno-missing-template-arg-list-after-template-kw'
++        ['OTHER_CPLUSPLUSFLAGS', 'OTHER_CFLAGS'].each do |k|
++          config.build_settings[k] = ['$(inherited)', flag]
++        end
++      end
++    end
++    # BoringSSL-GRPC: Xcode 26 không nhận cờ -GCC_WARN_INHIBIT_ALL_WARNINGS
++    if target.name == 'BoringSSL-GRPC'
++      target.source_build_phase.files.each do |file|
++        if file.settings && file.settings['COMPILER_FLAGS']
++          flags = file.settings['COMPILER_FLAGS'].split
++          flags.reject! { |f| f == '-GCC_WARN_INHIBIT_ALL_WARNINGS' }
++          file.settings['COMPILER_FLAGS'] = flags.join(' ')
++        end
++      end
++    end
+   end
+ end
+diff --git a/budget/ios/Runner.xcodeproj/project.pbxproj b/budget/ios/Runner.xcodeproj/project.pbxproj
+index 7ff9796..941142e 100644
+--- a/budget/ios/Runner.xcodeproj/project.pbxproj
++++ b/budget/ios/Runner.xcodeproj/project.pbxproj
+@@ -501,7 +501,7 @@
+ 					"$(inherited)",
+ 					"@executable_path/Frameworks",
+ 				);
+-				PRODUCT_BUNDLE_IDENTIFIER = "com.budget.tracker-app";
++				PRODUCT_BUNDLE_IDENTIFIER = vn.thong.cashew;
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				PROVISIONING_PROFILE_SPECIFIER = "";
+ 				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
+@@ -689,7 +689,7 @@
+ 					"$(inherited)",
+ 					"@executable_path/Frameworks",
+ 				);
+-				PRODUCT_BUNDLE_IDENTIFIER = "com.budget.tracker-app";
++				PRODUCT_BUNDLE_IDENTIFIER = vn.thong.cashew;
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				PROVISIONING_PROFILE_SPECIFIER = "";
+ 				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
+@@ -719,7 +719,7 @@
+ 					"$(inherited)",
+ 					"@executable_path/Frameworks",
+ 				);
+-				PRODUCT_BUNDLE_IDENTIFIER = "com.budget.tracker-app";
++				PRODUCT_BUNDLE_IDENTIFIER = vn.thong.cashew;
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				PROVISIONING_PROFILE_SPECIFIER = "";
+ 				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
+diff --git a/budget/ios/Runner/AppDelegate.swift b/budget/ios/Runner/AppDelegate.swift
+index 9580440..420adf2 100644
+--- a/budget/ios/Runner/AppDelegate.swift
++++ b/budget/ios/Runner/AppDelegate.swift
+@@ -2,6 +2,9 @@ import UIKit
+ import Flutter
+ import flutter_local_notifications
+ import app_links
++import Speech
++import AVFoundation
++import EventKit
+ 
+ @UIApplicationMain
+ @objc class AppDelegate: FlutterAppDelegate {
+@@ -20,6 +23,11 @@ import app_links
+ 
+     GeneratedPluginRegistrant.register(with: self)
+ 
++    // Giọng nói + Lịch (VoiceBridge)
++    if let controller = window?.rootViewController as? FlutterViewController {
++      VoiceBridge.shared.attach(messenger: controller.binaryMessenger)
++    }
++
+     // Retrieve the link from parameters
+     if let url = AppLinks.shared.getLink(launchOptions: launchOptions) {
+       // We have a link, propagate it to your Flutter app or not
+@@ -29,4 +37,223 @@ import app_links
+     
+     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+   }
++
++  // Link cashewvoice:// chỉ chuyển cho app_links. Nếu để đi qua mọi plugin thì
++  // firebase_auth gọi FIRAuth khi Firebase chưa khởi tạo → app văng.
++  override func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
++    if url.scheme?.lowercased() == "cashewvoice" {
++      AppLinks.shared.handleLink(url: url)
++      return true
++    }
++    return super.application(app, open: url, options: options)
++  }
++}
++
++
++// MARK: - VoiceBridge: nhận giọng nói tiếng Việt, đọc to, và ghi Lịch iPhone (EventKit)
++class VoiceBridge: NSObject {
++  static let shared = VoiceBridge()
++  private var channel: FlutterMethodChannel?
++  private let audioEngine = AVAudioEngine()
++  private var request: SFSpeechAudioBufferRecognitionRequest?
++  private var task: SFSpeechRecognitionTask?
++  private var recognizer: SFSpeechRecognizer?
++  private var silenceTimer: Timer?
++  private var maxTimer: Timer?
++  private var lastText = ""
++  private var finished = false
++  private let synth = AVSpeechSynthesizer()
++  private let store = EKEventStore()
++
++  func attach(messenger: FlutterBinaryMessenger) {
++    let ch = FlutterMethodChannel(name: "vn.thong.voice", binaryMessenger: messenger)
++    ch.setMethodCallHandler { [weak self] call, result in self?.handle(call, result) }
++    channel = ch
++  }
++
++  private func handle(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
++    let args = call.arguments as? [String: Any] ?? [:]
++    switch call.method {
++    case "speechStart": speechStart(locale: args["locale"] as? String ?? "vi-VN", result: result)
++    case "speechStop": finish(); result(nil)
++    case "say": say(args["text"] as? String ?? ""); result(nil)
++    case "calRequest": calRequest(result)
++    case "calList": result(calList())
++    case "calEvents": result(calEvents(args))
++    case "calCreate": calCreate(args, result)
++    case "calDelete":
++      if let id = args["id"] as? String, let ev = store.event(withIdentifier: id) {
++        do { try store.remove(ev, span: .thisEvent, commit: true); result(true) }
++        catch { result(FlutterError(code: "delete", message: error.localizedDescription, details: nil)) }
++      } else { result(false) }
++    case "openSettings":
++      if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
++      result(nil)
++    default: result(FlutterMethodNotImplemented)
++    }
++  }
++
++  // MARK: Speech
++  private func speechStart(locale: String, result: @escaping FlutterResult) {
++    SFSpeechRecognizer.requestAuthorization { status in
++      DispatchQueue.main.async {
++        guard status == .authorized else {
++          result(FlutterError(code: "speech-denied", message: "Chưa cho phép Nhận dạng giọng nói", details: nil)); return
++        }
++        AVAudioSession.sharedInstance().requestRecordPermission { granted in
++          DispatchQueue.main.async {
++            guard granted else {
++              result(FlutterError(code: "mic-denied", message: "Chưa cho phép dùng Micro", details: nil)); return
++            }
++            do { try self.startRecognition(locale: locale); result(true) }
++            catch { result(FlutterError(code: "start", message: error.localizedDescription, details: nil)) }
++          }
++        }
++      }
++    }
++  }
++
++  private func startRecognition(locale: String) throws {
++    cleanup()
++    synth.stopSpeaking(at: .immediate)
++    finished = false
++    lastText = ""
++    recognizer = SFSpeechRecognizer(locale: Locale(identifier: locale))
++    guard let recognizer = recognizer, recognizer.isAvailable else {
++      throw NSError(domain: "voice", code: 1, userInfo: [NSLocalizedDescriptionKey: "Nhận dạng tiếng Việt chưa sẵn sàng (cần mạng hoặc tải tiếng Việt cho Đọc chính tả)"])
++    }
++    let session = AVAudioSession.sharedInstance()
++    try session.setCategory(.playAndRecord, mode: .measurement, options: [.duckOthers, .defaultToSpeaker, .allowBluetooth])
++    try session.setActive(true, options: .notifyOthersOnDeactivation)
++    let req = SFSpeechAudioBufferRecognitionRequest()
++    req.shouldReportPartialResults = true
++    if #available(iOS 16.0, *) { req.addsPunctuation = false }
++    request = req
++    let input = audioEngine.inputNode
++    let format = input.outputFormat(forBus: 0)
++    // Micro đang bị app khác giữ (gọi điện, làm camera cho Mac...) → báo lỗi thay vì để app tắt ngang
++    guard format.sampleRate > 0 && format.channelCount > 0 else {
++      try? session.setActive(false, options: .notifyOthersOnDeactivation)
++      throw NSError(domain: "voice", code: 2, userInfo: [NSLocalizedDescriptionKey: "Micro đang bận (đang gọi điện hoặc app khác đang dùng). Thử lại sau."])
++    }
++    input.removeTap(onBus: 0)
++    input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
++      self?.request?.append(buffer)
++    }
++    audioEngine.prepare()
++    try audioEngine.start()
++    task = recognizer.recognitionTask(with: req) { [weak self] res, err in
++      guard let self = self else { return }
++      if let res = res {
++        let text = res.bestTranscription.formattedString
++        DispatchQueue.main.async {
++          if self.finished { return }
++          self.lastText = text
++          self.channel?.invokeMethod("onPartial", arguments: text)
++          self.resetSilenceTimer()
++          if res.isFinal { self.finish() }
++        }
++      }
++      if err != nil {
++        DispatchQueue.main.async { self.finish() }
++      }
++    }
++    maxTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in self?.finish() }
++    // nếu không nói gì trong 6 giây thì dừng
++    silenceTimer = Timer.scheduledTimer(withTimeInterval: 6, repeats: false) { [weak self] _ in self?.finish() }
++  }
++
++  private func resetSilenceTimer() {
++    silenceTimer?.invalidate()
++    silenceTimer = Timer.scheduledTimer(withTimeInterval: 1.6, repeats: false) { [weak self] _ in self?.finish() }
++  }
++
++  private func finish() {
++    if finished { return }
++    finished = true
++    cleanup()
++    channel?.invokeMethod("onFinal", arguments: lastText)
++  }
++
++  private func cleanup() {
++    silenceTimer?.invalidate(); silenceTimer = nil
++    maxTimer?.invalidate(); maxTimer = nil
++    if audioEngine.isRunning { audioEngine.stop() }
++    audioEngine.inputNode.removeTap(onBus: 0)
++    request?.endAudio(); request = nil
++    task?.cancel(); task = nil
++    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.duckOthers])
++  }
++
++  private func say(_ text: String) {
++    guard !text.isEmpty else { return }
++    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.duckOthers])
++    try? AVAudioSession.sharedInstance().setActive(true)
++    synth.stopSpeaking(at: .immediate)
++    let u = AVSpeechUtterance(string: text)
++    u.voice = AVSpeechSynthesisVoice(language: "vi-VN")
++    u.rate = AVSpeechUtteranceDefaultSpeechRate * 1.05
++    synth.speak(u)
++  }
++
++  // MARK: Calendar
++  private func hasAccess() -> Bool {
++    let st = EKEventStore.authorizationStatus(for: .event)
++    if #available(iOS 17.0, *) { return st == .fullAccess }
++    return st == .authorized
++  }
++
++  private func calRequest(_ result: @escaping FlutterResult) {
++    if hasAccess() { result(true); return }
++    let done: (Bool, Error?) -> Void = { granted, _ in DispatchQueue.main.async { result(granted) } }
++    if #available(iOS 17.0, *) { store.requestFullAccessToEvents(completion: done) }
++    else { store.requestAccess(to: .event, completion: done) }
++  }
++
++  private func calList() -> [[String: Any]] {
++    guard hasAccess() else { return [] }
++    let def = store.defaultCalendarForNewEvents?.calendarIdentifier
++    return store.calendars(for: .event).map { c in
++      ["id": c.calendarIdentifier, "title": c.title, "source": c.source.title,
++       "writable": c.allowsContentModifications, "isDefault": c.calendarIdentifier == def,
++       "type": c.type.rawValue]
++    }
++  }
++
++  private func calEvents(_ a: [String: Any]) -> [[String: Any]] {
++    guard hasAccess() else { return [] }
++    let from = Date(timeIntervalSince1970: (a["from"] as? Double ?? 0) / 1000)
++    let to = Date(timeIntervalSince1970: (a["to"] as? Double ?? 0) / 1000)
++    var cals: [EKCalendar]? = nil
++    if let ids = a["calendarIds"] as? [String], !ids.isEmpty {
++      cals = store.calendars(for: .event).filter { ids.contains($0.calendarIdentifier) }
++    } else {
++      // bỏ lịch ngày lễ / sinh nhật
++      cals = store.calendars(for: .event).filter { $0.type != .birthday && !$0.title.lowercased().contains("holiday") && !$0.title.lowercased().contains("ngày lễ") }
++    }
++    let pred = store.predicateForEvents(withStart: from, end: to, calendars: cals)
++    return store.events(matching: pred).sorted { $0.startDate < $1.startDate }.map { e in
++      ["id": e.eventIdentifier ?? "", "title": e.title ?? "(không tên)",
++       "start": e.startDate.timeIntervalSince1970 * 1000, "end": e.endDate.timeIntervalSince1970 * 1000,
++       "allDay": e.isAllDay, "calendar": e.calendar.title, "location": e.location ?? ""]
++    }
++  }
++
++  private func calCreate(_ a: [String: Any], _ result: @escaping FlutterResult) {
++    guard hasAccess() else { result(FlutterError(code: "cal-denied", message: "Chưa cho phép truy cập Lịch", details: nil)); return }
++    let ev = EKEvent(eventStore: store)
++    ev.title = a["title"] as? String ?? "Lịch hẹn"
++    ev.startDate = Date(timeIntervalSince1970: (a["start"] as? Double ?? 0) / 1000)
++    ev.endDate = Date(timeIntervalSince1970: (a["end"] as? Double ?? 0) / 1000)
++    ev.isAllDay = a["allDay"] as? Bool ?? false
++    if let loc = a["location"] as? String, !loc.isEmpty { ev.location = loc }
++    if let notes = a["notes"] as? String, !notes.isEmpty { ev.notes = notes }
++    if let id = a["calendarId"] as? String, let cal = store.calendar(withIdentifier: id) { ev.calendar = cal }
++    else { ev.calendar = store.defaultCalendarForNewEvents }
++    if let alarms = a["alarms"] as? [Int] {
++      ev.alarms = alarms.map { EKAlarm(relativeOffset: TimeInterval(-$0 * 60)) }
++    }
++    do { try store.save(ev, span: .thisEvent, commit: true); result(ev.eventIdentifier) }
++    catch { result(FlutterError(code: "save", message: error.localizedDescription, details: nil)) }
++  }
+ }
+diff --git a/budget/ios/Runner/Info.plist b/budget/ios/Runner/Info.plist
+index 1b2a101..6da4fe8 100644
+--- a/budget/ios/Runner/Info.plist
++++ b/budget/ios/Runner/Info.plist
+@@ -6,6 +6,14 @@
+   <false/>
+   <key>LSSupportsOpeningDocumentsInPlace</key>
+   <true/>
++  <key>NSMicrophoneUsageDescription</key>
++  <string>Dùng micro để bạn nói chi tiêu và lịch hẹn</string>
++  <key>NSSpeechRecognitionUsageDescription</key>
++  <string>Chuyển giọng nói tiếng Việt thành chữ để ghi chi tiêu và lịch hẹn</string>
++  <key>NSCalendarsUsageDescription</key>
++  <string>Lưu lịch hẹn vào Lịch (đồng bộ Google Calendar) và kiểm tra trùng giờ</string>
++  <key>NSCalendarsFullAccessUsageDescription</key>
++  <string>Lưu lịch hẹn vào Lịch (đồng bộ Google Calendar) và kiểm tra trùng giờ</string>
+   <key>NSFaceIDUsageDescription</key>
+   <string>Lock the application</string>
+   <key>NSPhotoLibraryUsageDescription</key>
+@@ -69,6 +77,16 @@
+         <string>com.googleusercontent.apps.267621253497-ih94g1srq37gun4mdmvadgl3ev588vpf</string>
+       </array>
+     </dict>
++    <dict>
++      <key>CFBundleTypeRole</key>
++      <string>Editor</string>
++      <key>CFBundleURLName</key>
++      <string>vn.thong.cashew.voice</string>
++      <key>CFBundleURLSchemes</key>
++      <array>
++        <string>cashewvoice</string>
++      </array>
++    </dict>
+   </array>
+   <key>CFBundleLocalizations</key>
+   <array>
+diff --git a/budget/ios/Runner/Runner.entitlements b/budget/ios/Runner/Runner.entitlements
+index 04f0318..6631ffa 100644
+--- a/budget/ios/Runner/Runner.entitlements
++++ b/budget/ios/Runner/Runner.entitlements
+@@ -2,11 +2,5 @@
+ <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+ <plist version="1.0">
+ <dict>
+-	<key>aps-environment</key>
+-	<string>development</string>
+-	<key>com.apple.developer.associated-domains</key>
+-	<array>
+-		<string>applinks:cashewapp.web.app</string>
+-	</array>
+ </dict>
+ </plist>
+diff --git a/budget/lib/struct/defaultPreferences.dart b/budget/lib/struct/defaultPreferences.dart
+index 06adbda..0421f59 100644
+--- a/budget/lib/struct/defaultPreferences.dart
++++ b/budget/lib/struct/defaultPreferences.dart
+@@ -21,7 +21,7 @@ Future<Map<String, dynamic>> getDefaultPreferences() async {
+     "syncEveryChange": kIsWeb,
+     "devicesHaveBeenSynced": 1,
+     "numBackups": 1,
+-    "theme": "system", //system, light, dark
++    "theme": "light", //system, light, dark
+     "use24HourFormat": "system", //system, 12-hour, 24-hour
+     "numberCountUpAnimation": true,
+     "appAnimations": AppAnimations.all.index,
+@@ -29,7 +29,7 @@ Future<Map<String, dynamic>> getDefaultPreferences() async {
+     "showExtraInfoText": true,
+     "selectedWalletPk": "0",
+     "selectedSubscriptionType": 0,
+-    "accentColor": toHexString(Color(0xFF1B447A)),
++    "accentColor": toHexString(Color(0xFF7EB6E8)),
+     "accentSystemColor": await systemColorByDefault(),
+     "widgetOpacity": 1,
+     "widgetTheme": "system", //system, light, dark
+diff --git a/budget/lib/struct/quickActions.dart b/budget/lib/struct/quickActions.dart
+index efb98b1..399dec4 100644
+--- a/budget/lib/struct/quickActions.dart
++++ b/budget/lib/struct/quickActions.dart
+@@ -14,6 +14,7 @@ import "package:flutter/material.dart";
+ import "package:provider/provider.dart";
+ import "package:quick_actions/quick_actions.dart";
+ import 'package:budget/pages/addWalletPage.dart';
++import 'package:budget/voice/voicePage.dart';
+ 
+ Throttler quickActionThrottler =
+     Throttler(duration: Duration(milliseconds: 350));
+@@ -25,7 +26,11 @@ void runQuickActionsPayLoads(context) async {
+     if (!quickActionThrottler.canProceed()) return;
+ 
+     if (Navigator.of(context).canPop() == false || entireAppLoaded) {
+-      if (quickAction == "addTransaction") {
++      if (quickAction == "voice") {
++        Future.delayed(Duration(milliseconds: 50), () {
++          openVoicePage(context);
++        });
++      } else if (quickAction == "addTransaction") {
+         // Add a delay so the keyboard can focus
+         Future.delayed(Duration(milliseconds: 50), () {
+           pushRoute(
+@@ -66,6 +71,10 @@ void runQuickActionsPayLoads(context) async {
+   });
+   List<Budget> budgets = await database.getAllBudgets();
+   quickActions.setShortcutItems(<ShortcutItem>[
++    ShortcutItem(
++      type: "voice",
++      localizedTitle: "Nói để ghi",
++    ),
+     ShortcutItem(
+       type: "addTransaction",
+       localizedTitle: "add-transaction".tr(),
+diff --git a/budget/lib/struct/settings.dart b/budget/lib/struct/settings.dart
+index 313d0dc..464ee21 100644
+--- a/budget/lib/struct/settings.dart
++++ b/budget/lib/struct/settings.dart
+@@ -76,6 +76,15 @@ Future<bool> initializeSettings() async {
+   }
+ 
+   appStateSettings = userSettings;
++
++  // Giao diện trắng + xanh pastel (áp dụng một lần, sau đó vẫn đổi được trong Cài đặt)
++  if (appStateSettings["voicePastelTheme"] != true) {
++    appStateSettings["theme"] = "light";
++    appStateSettings["accentSystemColor"] = false;
++    appStateSettings["accentColor"] = toHexString(Color(0xFF7EB6E8));
++    appStateSettings["materialYou"] = true;
++    appStateSettings["voicePastelTheme"] = true;
++  }
+   print(
+       "App settings loaded: if logging is enabled, logs will now be captured");
+ 
+diff --git a/budget/lib/voice/viParser.dart b/budget/lib/voice/viParser.dart
+new file mode 100644
+index 0000000..7eb35c9
+--- /dev/null
++++ b/budget/lib/voice/viParser.dart
+@@ -0,0 +1,640 @@
++// Bộ hiểu câu nói tiếng Việt: lịch hẹn (ngày, giờ, nhắc, địa điểm) và chi tiêu (số tiền, lý do, danh mục).
++// Viết lại từ bản JavaScript của web app "Lịch Giọng Nói".
++
++const String _viFrom = 'àáâãäåçèéêëìíîïñòóôõöùúûüýàáâãäåçèéêëìíîïñòóôõöùúûüýÿāāăăąąććĉĉċċččďďđđēēĕĕėėęęěěĝĝğğġġģģĥĥĩĩīīĭĭįįĵĵķķĺĺļļľľńńņņňňōōŏŏőőŕŕŗŗřřśśŝŝşşššţţťťũũūūŭŭůůűűųųŵŵŷŷÿźźżżžžơơưưǎǎǐǐǒǒǔǔǖǖǘǘǚǚǜǜǟǟǡǡǧǧǩǩǫǫǭǭǰǵǵǹǹǻǻȁȁȃȃȅȅȇȇȉȉȋȋȍȍȏȏȑȑȓȓȕȕȗȗșșțțȟȟȧȧȩȩȫȫȭȭȯȯȱȱȳȳḁḁḃḃḅḅḇḇḉḉḋḋḍḍḏḏḑḑḓḓḕḕḗḗḙḙḛḛḝḝḟḟḡḡḣḣḥḥḧḧḩḩḫḫḭḭḯḯḱḱḳḳḵḵḷḷḹḹḻḻḽḽḿḿṁṁṃṃṅṅṇṇṉṉṋṋṍṍṏṏṑṑṓṓṕṕṗṗṙṙṛṛṝṝṟṟṡṡṣṣṥṥṧṧṩṩṫṫṭṭṯṯṱṱṳṳṵṵṷṷṹṹṻṻṽṽṿṿẁẁẃẃẅẅẇẇẉẉẋẋẍẍẏẏẑẑẓẓẕẕẖẗẘẙạạảảấấầầẩẩẫẫậậắắằằẳẳẵẵặặẹẹẻẻẽẽếếềềểểễễệệỉỉịịọọỏỏốốồồổổỗỗộộớớờờởởỡỡợợụụủủứứừừửửữữựựỳỳỵỵỷỷỹỹ';
++const String _viTo = 'aaaaaaceeeeiiiinooooouuuuyaaaaaaceeeeiiiinooooouuuuyyaaaaaaccccccccddddeeeeeeeeeegggggggghhiiiiiiiijjkkllllllnnnnnnoooooorrrrrrssssssssttttuuuuuuuuuuuuwwyyyzzzzzzoouuaaiioouuuuuuuuuuaaaaggkkoooojggnnaaaaaaeeeeiiiioooorrrruuuusstthhaaeeooooooooyyaabbbbbbccddddddddddeeeeeeeeeeffgghhhhhhhhhhiiiikkkkkkllllllllmmmmmmnnnnnnnnoooooooopppprrrrrrrrssssssssssttttttttuuuuuuuuuuvvvvwwwwwwwwwwxxxxyyzzzzzzhtwyaaaaaaaaaaaaaaaaaaaaaaaaeeeeeeeeeeeeeeeeiiiioooooooooooooooooooooooouuuuuuuuuuuuuuyyyyyyyy';
++
++
++Map<int, String>? _viMap;
++Map<int, String> _map() {
++  if (_viMap != null) return _viMap!;
++  final m = <int, String>{};
++  for (int i = 0; i < _viFrom.length; i++) {
++    m[_viFrom.codeUnitAt(i)] = _viTo[i];
++  }
++  return _viMap = m;
++}
++
++/// Bỏ dấu, chữ thường; giữ nguyên độ dài để vị trí khớp với câu gốc.
++String viStrip(String s) {
++  final m = _map();
++  final b = StringBuffer();
++  for (int i = 0; i < s.length; i++) {
++    final ch = s[i];
++    String low = ch.toLowerCase();
++    if (low.length != 1) low = ch;
++    b.write(m[low.codeUnitAt(0)] ?? low);
++  }
++  return b.toString();
++}
++
++class ParsedEvent {
++  String title;
++  DateTime start;
++  DateTime end;
++  bool allDay;
++  List<int>? reminders; // phút trước giờ bắt đầu
++  String location;
++  bool hasDate;
++  bool hasTime;
++  ParsedEvent({
++    required this.title,
++    required this.start,
++    required this.end,
++    required this.allDay,
++    this.reminders,
++    this.location = '',
++    this.hasDate = false,
++    this.hasTime = false,
++  });
++  @override
++  String toString() =>
++      '$title | $start - $end${allDay ? " (cả ngày)" : ""}${location.isNotEmpty ? " @$location" : ""}${reminders != null ? " nhắc $reminders" : ""}${hasDate ? "" : " (không rõ ngày)"}';
++}
++
++class ParsedMoney {
++  double amount;
++  String reason;
++  String category; // Ăn uống, Đi chợ, Đi lại, Hoá đơn, Sức khoẻ, Mua sắm, Giải trí, Du lịch, Gia đình, Thu nhập, Khác
++  bool income;
++  DateTime date;
++  bool future;
++  ParsedMoney({
++    required this.amount,
++    required this.reason,
++    required this.category,
++    required this.income,
++    required this.date,
++    required this.future,
++  });
++  @override
++  String toString() => '${income ? "+" : "-"}${amount.toStringAsFixed(0)} | $reason | $category | $date';
++}
++
++const Map<String, double> _numw = {
++  'muoi mot': 11, 'muoi hai': 12, 'muoi': 10, 'mot': 1, 'hai': 2, 'ba': 3, 'bon': 4,
++  'nam': 5, 'sau': 6, 'bay': 7, 'tam': 8, 'chin': 9, 'nua': 0.5,
++};
++const String _H = r'(\d{1,2}|muoi mot|muoi hai|muoi|mot|hai|ba|bon|nam|sau|bay|tam|chin)';
++const String _N = r'(\d{1,3}|muoi mot|muoi hai|muoi|mot|hai|ba|bon|nam|sau|bay|tam|chin|nua)';
++const String _PERIOD = r'(sang|trua|chieu|toi|dem|khuya)';
++const Map<String, String> _periodAcc = {
++  'sang': 'sáng', 'trua': 'trưa', 'chieu': 'chiều', 'toi': 'tối', 'dem': 'đêm', 'khuya': 'khuya'
++};
++const String _SEP = r'(?:gio|h|g|:)(?![a-z])';
++const Map<String, int> _periodDefault = {'sang': 8, 'trua': 12, 'chieu': 14, 'toi': 19, 'dem': 21, 'khuya': 22};
++
++double? _num(String? x) {
++  if (x == null) return null;
++  if (RegExp(r'^\d').hasMatch(x)) return double.parse(x);
++  return _numw[x];
++}
++
++int _adjustHour(int h, String? period) {
++  if (period == 'chieu' || period == 'toi') return h < 12 ? h + 12 : (h == 12 && period == 'toi' ? 0 : h);
++  if (period == 'trua') return h <= 4 ? h + 12 : h;
++  if (period == 'dem' || period == 'khuya') return (h >= 7 && h < 12) ? h + 12 : (h == 12 ? 0 : h);
++  if (period == 'sang') return h == 12 ? 0 : h;
++  return (h >= 1 && h <= 5) ? h + 12 : h;
++}
++
++DateTime _addDays(DateTime d, int n) => DateTime(d.year, d.month, d.day + n);
++
++class _Time {
++  int h;
++  int mi;
++  String? period;
++  int pos;
++  _Time(this.h, this.mi, this.period, this.pos);
++}
++
++class _Ctx {
++  String orig;
++  String t;
++  late List<bool> used;
++  bool hasAccents;
++  _Ctx(this.orig)
++      : t = viStrip(orig),
++        hasAccents = false {
++    used = List<bool>.filled(orig.length, false);
++    hasAccents = t != orig.toLowerCase();
++  }
++
++  String o(int a, int b) => orig.substring(a, b);
++
++  void consume(int a, int b) {
++    for (int i = a; i < b; i++) {
++      used[i] = true;
++    }
++    t = t.substring(0, a) + ' ' * (b - a) + t.substring(b);
++  }
++
++  /// Vị trí bắt đầu của nhóm i trong câu (tìm trong phạm vi đoạn khớp).
++  int gs(RegExpMatch m, int i) {
++    final g = m.group(i);
++    if (g == null) return -1;
++    final p = m.input.indexOf(g, m.start);
++    return p < 0 ? m.start : p;
++  }
++
++  int ge(RegExpMatch m, int i) => gs(m, i) + (m.group(i)?.length ?? 0);
++
++  String g(RegExpMatch m, int i) => m.group(i) == null ? '' : o(gs(m, i), ge(m, i));
++
++  bool sameWord(String w, String accented) {
++    final x = w.toLowerCase();
++    return x == accented || (!hasAccents && x == viStrip(accented));
++  }
++
++  bool okPeriod(RegExpMatch m, int i, bool strict) {
++    final p = m.group(i);
++    if (p == null) return true;
++    final w = g(m, i);
++    if (p == 'toi' && strict && w.toLowerCase() == 'toi') return false;
++    return sameWord(w, _periodAcc[p]!);
++  }
++
++  /// cb trả false: không ăn đoạn khớp.
++  void each(String pattern, bool? Function(RegExpMatch m) cb) {
++    final re = RegExp(pattern);
++    final found = re.allMatches(t).toList();
++    for (final m in found) {
++      if (m.end == m.start) continue;
++      if (t.substring(m.start, m.end).trim() != m.group(0)!.trim()) continue;
++      if (cb(m) != false) consume(m.start, m.end);
++    }
++  }
++}
++
++/// iPhone hay chép giờ thành số: "8:30", "08:30", "08.30", "08.030".
++/// Đổi về "8 giờ 30" để khỏi bị hiểu nhầm là tiền.
++String normalizeSpeech(String text) {
++  String fix(Match m, String h, String mi) {
++    final hh = int.parse(h), mm = int.parse(mi);
++    if (hh > 24 || mm > 59) return m.group(0)!;
++    return mm == 0 ? '$hh giờ' : '$hh giờ $mm';
++  }
++  var s = text;
++  // 8:30, 08:30, 8:030
++  s = s.replaceAllMapped(RegExp(r'(?<![\d.,])(\d{1,2}):0?(\d{2})(?![\d.,])'), (m) => fix(m, m.group(1)!, m.group(2)!));
++  // 08.30, 08.030 (giờ có số 0 đứng đầu: tiền không ai ghi vậy)
++  s = s.replaceAllMapped(RegExp(r'(?<![\d.,])(0\d)[.,]0?(\d{2})(?![\d.,])'), (m) => fix(m, m.group(1)!, m.group(2)!));
++  // 8.30, 10.15 (đúng 2 số sau dấu chấm)
++  s = s.replaceAllMapped(RegExp(r'(?<![\d.,])([1-9]|1\d|2[0-4])\.(\d{2})(?![\d.,])'), (m) => fix(m, m.group(1)!, m.group(2)!));
++  return s;
++}
++
++ParsedEvent parseEvent(String text, [DateTime? now]) {
++  now ??= DateTime.now();
++  text = normalizeSpeech(text);
++  final c = _Ctx(text.trim());
++  final today = DateTime(now.year, now.month, now.day);
++  List<int>? reminders;
++  int? durationMin;
++  String location = '';
++  DateTime? date;
++  bool dateSpecified = false;
++  Map<String, dynamic>? weekdayRule;
++  final times = <_Time>[];
++  String? periodOnly;
++
++  int toMin(double n, String unit) => (unit == 'phut'
++          ? n
++          : unit == 'ngay'
++              ? n * 1440
++              : unit == 'tuan'
++                  ? n * 10080
++                  : n * 60)
++      .round();
++
++  // 1) Nhắc trước
++  c.each(r'\b(?:nho\s+)?(?:nhac|bao)(?:\s+(?:toi|minh|em|anh|chi|lai))?\s+(?:truoc|som)\s+' + _N + r'\s*(phut|tieng|gio|ngay|tuan)(?:\s+truoc)?\b', (m) {
++    (reminders ??= []).add(toMin(_num(m.group(1))!, m.group(2)!));
++    return null;
++  });
++  c.each(r'\b(?:nhac|bao)(?:\s+(?:toi|minh|em|anh|chi|lai))?\s+(\d{1,3}|muoi|mot|hai|ba|nam|nua)\s*(phut|tieng|gio|ngay)\s+truoc\b', (m) {
++    (reminders ??= []).add(toMin(_num(m.group(1))!, m.group(2)!));
++    return null;
++  });
++
++  // 2) Thời lượng
++  c.each(r'\b(?:trong(?:\s+vong)?|keo\s+dai|mat|khoang|tam)\s+' + _N + r'\s*(tieng|gio|phut)(\s+ruoi)?\b', (m) {
++    double mins = m.group(2) == 'phut' ? _num(m.group(1))! : _num(m.group(1))! * 60;
++    if (m.group(3) != null) mins += 30;
++    durationMin = mins.round();
++    return null;
++  });
++  c.each(r'\b' + _N + r'\s*tieng(\s+ruoi)?\b', (m) {
++    durationMin = (_num(m.group(1))! * 60 + (m.group(2) != null ? 30 : 0)).round();
++    return null;
++  });
++
++  // 3) Khoảng giờ "từ 2 đến 4 giờ chiều"
++  _Time? bareStart;
++  c.each(r'\b(?:tu\s+)?' + _H + r'(?:\s*(?:gio|h|:)\s*(\d{1,2}|ruoi)?)?\s*(?:-|den|toi)\s*(?=' + _H + r'\s*' + _SEP + ')', (m) {
++    final sepWord = m.group(0)!;
++    if (RegExp(r'\btoi\s*$').hasMatch(sepWord)) {
++      final w = c.o(m.end - 4 < 0 ? 0 : m.end - 4, m.end).trim();
++      if (w.toLowerCase().contains('ố')) return false;
++    }
++    final mi = m.group(2) == 'ruoi' ? 30 : (m.group(2) != null ? int.parse(m.group(2)!) : 0);
++    bareStart = _Time(_num(m.group(1))!.toInt(), mi, null, m.start);
++    return null;
++  });
++
++  // 4) Giờ cụ thể. Nhóm: 1 buổi trước, 2 nay/mai, 3 giờ, 4 rưỡi, 5 kém, 6 phút, 7 buổi sau
++  int? timeDay;
++  final timeRe = r'(?:\b' + _PERIOD + r'\s+(?:(nay|mai)\s+)?(?:luc\s+)?)?\b' + _H + r'\s*' + _SEP +
++      r'\s*(?:(ruoi)\b|kem\s*(\d{1,2})(?:\s*phut)?|(\d{1,2})(?:\s*(?:phut|p)(?![a-z]))?)?' +
++      r'(?:\s+' + _PERIOD + r'\b)?';
++  c.each(timeRe, (m) {
++    final p1 = m.group(1) != null && c.okPeriod(m, 1, false) ? m.group(1) : null;
++    final p7 = m.group(7) != null && c.okPeriod(m, 7, false) ? m.group(7) : null;
++    final hd = _num(m.group(3));
++    if (hd == null || hd > 24) return false;
++    final h = hd.toInt();
++    final mi = m.group(4) != null
++        ? 30
++        : (m.group(5) != null ? -int.parse(m.group(5)!) : (m.group(6) != null ? int.parse(m.group(6)!) : 0));
++    if (mi > 59) return false;
++    times.add(_Time(h, mi, p1 ?? p7, m.start));
++    if (p1 != null && m.group(2) != null) timeDay = m.group(2) == 'nay' ? 0 : 1;
++    // vị trí nhóm giờ: tìm sau phần buổi
++    int hourPos = m.start;
++    if (m.group(1) != null) {
++      final rest = m.group(0)!;
++      final mm = RegExp(r'^\S+\s+(?:(?:nay|mai)\s+)?(?:luc\s+)?').firstMatch(rest);
++      hourPos = m.start + (mm?.end ?? 0);
++    }
++    int s0 = (m.group(1) != null && p1 == null) ? hourPos : m.start;
++    int e0 = m.end;
++    if (m.group(7) != null && p7 == null) {
++      e0 = m.start + m.group(0)!.lastIndexOf(m.group(7)!);
++    }
++    c.consume(s0, e0);
++    return false;
++  });
++  if (timeDay != null) {
++    date = _addDays(today, timeDay!);
++    dateSpecified = true;
++  }
++
++  // 5) Ngày
++  const wdMap = {'2': 1, 'hai': 1, '3': 2, 'ba': 2, '4': 3, 'tu': 3, '5': 4, 'nam': 4, '6': 5, 'sau': 5, '7': 6, 'bay': 6};
++  c.each(r'\b(?:(?:vao|ngay)\s+)?(?:(thu)\s*(2|3|4|5|6|7|hai|ba|tu|nam|sau|bay)|(chu\s*nhat|cn))\b(?:\s+(tuan\s+(?:sau|toi|nay|ke\s+tiep|ke)))?', (m) {
++    if (m.group(1) != null && !c.sameWord(c.g(m, 1), 'thứ')) return false;
++    final wd = m.group(3) != null ? 7 : wdMap[m.group(2)]!; // 7 = Chủ nhật (DateTime.sunday)
++    weekdayRule = {
++      'wd': wd,
++      'mode': m.group(4) != null ? (m.group(4)!.contains('nay') ? 'this' : 'next') : 'auto'
++    };
++    dateSpecified = true;
++    return null;
++  });
++  c.each(r'\bcuoi\s+tuan(?:\s+(?:nay|sau|toi))?\b', (m) {
++    weekdayRule = {'wd': 6, 'mode': RegExp(r'sau|toi').hasMatch(m.group(0)!) ? 'next' : 'auto'};
++    dateSpecified = true;
++    return null;
++  });
++  c.each(r'\b(?:ngay|mung|hom)?\s*(\d{1,2})\s*(?:\/|-|\.|thang)\s*(\d{1,2})(?:\s*(?:\/|-|\.|nam)\s*(\d{2,4}))?\b', (m) {
++    final d = int.parse(m.group(1)!), mo = int.parse(m.group(2)!);
++    int? y = m.group(3) != null ? int.parse(m.group(3)!) : null;
++    if (d < 1 || d > 31 || mo < 1 || mo > 12) return false;
++    if (y != null && y < 100) y += 2000;
++    var dt = DateTime(y ?? today.year, mo, d);
++    if (y == null && dt.isBefore(today)) dt = DateTime(today.year + 1, mo, d);
++    date = dt;
++    dateSpecified = true;
++    return null;
++  });
++  c.each(r'\b(?:ngay|mung)\s+(\d{1,2})\b(?!\s*(?:\/|thang|gio|h\b|tieng|phut))', (m) {
++    final d = int.parse(m.group(1)!);
++    if (d < 1 || d > 31) return false;
++    var dt = DateTime(today.year, today.month, d);
++    if (dt.isBefore(today)) dt = DateTime(today.year, today.month + 1, d);
++    date = dt;
++    dateSpecified = true;
++    return null;
++  });
++  c.each(r'\b' + _N + r'\s+(ngay|tuan|thang)\s+(nua|toi|sau)\b', (m) {
++    final n = _num(m.group(1))!.toInt();
++    if (m.group(3) == 'toi' && c.g(m, 3).contains('ố')) return false;
++    if (m.group(2) == 'ngay') {
++      date = _addDays(today, n);
++    } else if (m.group(2) == 'tuan') {
++      date = _addDays(today, n * 7);
++    } else {
++      date = DateTime(today.year, today.month + n, today.day);
++    }
++    dateSpecified = true;
++    return null;
++  });
++  c.each(r'\b(sang|trua|chieu|toi|dem)\s+(nay|mai|mot)\b', (m) {
++    if (!c.okPeriod(m, 1, false)) return false;
++    if (m.group(2) == 'mot' && !c.sameWord(c.g(m, 2), 'mốt')) return false;
++    periodOnly ??= m.group(1);
++    date = _addDays(today, m.group(2) == 'nay' ? 0 : m.group(2) == 'mai' ? 1 : 2);
++    dateSpecified = true;
++    return null;
++  });
++  c.each(r'\b(?:hom\s+nay|bua\s+nay|ngay\s+hom\s+nay)\b', (m) {
++    date = today;
++    dateSpecified = true;
++    return null;
++  });
++  c.each(r'\b(?:hom|bua)\s+(qua|kia)\b', (m) {
++    date = _addDays(today, m.group(1) == 'qua' ? -1 : -2);
++    dateSpecified = true;
++    return null;
++  });
++  c.each(r'\b(?:ngay\s+mai|mai)\b', (m) {
++    final w = c.o(m.start, m.end);
++    if (w == 'Mai' && m.start > 0) return false; // tên người
++    final before = c.t.substring(m.start - 6 < 0 ? 0 : m.start - 6, m.start);
++    if (RegExp(r'\b(chi|anh|co|em|ba|ong|ban|be|thay|chu|di|cau)\s*$').hasMatch(before)) return false;
++    if (!c.sameWord(w.split(RegExp(r'\s+')).last, 'mai')) return false;
++    date = _addDays(today, 1);
++    dateSpecified = true;
++    return null;
++  });
++  c.each(r'\b(?:ngay\s+mot|ngay\s+kia|mot)\b', (m) {
++    final w = c.o(m.start, m.end).toLowerCase();
++    if (w == 'mot' || w == 'một') return false;
++    date = _addDays(today, 2);
++    dateSpecified = true;
++    return null;
++  });
++  c.each(r'\btuan\s+(?:sau|toi)\b', (m) {
++    if (c.o(m.start, m.end).contains('ố')) return false;
++    if (weekdayRule == null && date == null) {
++      date = _addDays(today, 7);
++      dateSpecified = true;
++    }
++    return null;
++  });
++
++  // 6) Buổi đứng riêng
++  c.each(r'\b(?:(an|bua|com|xem)\s+)?(?:buoi\s+)?(sang|trua|chieu|toi|dem)\b', (m) {
++    if (!c.okPeriod(m, 2, true)) return false;
++    if (m.group(1) != null) {
++      periodOnly ??= m.group(2);
++      return false; // "ăn tối": giữ trong tên
++    }
++    periodOnly ??= m.group(2);
++    return null;
++  });
++
++  // 7) Địa điểm
++  c.each(r'\b(tai|o|dia\s+diem)\s+([^,.;!?\n]+?)(?=\s{2,}|[,.;!?\n]|\s+(?:luc|vao|voi|nhac|de|roi)\b|$)', (m) {
++    final w = c.g(m, 1).toLowerCase();
++    if (!(w == 'tại' || w == 'tai' || w == 'ở' || w == 'địa điểm' || w == 'dia diem')) return false;
++    final loc = c.g(m, 2).trim();
++    if (loc.length < 2) return false;
++    location = loc;
++    return null;
++  });
++
++  // ---- Ghép ngày giờ ----
++  if (bareStart != null && times.isNotEmpty) times.insert(0, bareStart!);
++  times.sort((a, b) => a.pos.compareTo(b.pos));
++  final st = times.isNotEmpty ? times[0] : null;
++  final en = times.length > 1 ? times[1] : null;
++  final hasTime = st != null || periodOnly != null;
++  int? sh, eh;
++  int sm = 0, em = 0;
++  if (st != null) {
++    final per = st.period ?? en?.period ?? periodOnly;
++    sh = _adjustHour(st.h, per);
++    sm = st.mi;
++    if (sm < 0) {
++      sh -= 1;
++      sm += 60;
++    }
++    if (en != null) {
++      eh = _adjustHour(en.h, en.period ?? per);
++      em = en.mi;
++      if (em < 0) {
++        eh -= 1;
++        em += 60;
++      }
++      if (eh * 60 + em <= sh * 60 + sm && eh < 12) eh += 12;
++    }
++  } else if (periodOnly != null) {
++    sh = _periodDefault[periodOnly];
++  }
++
++  final nowMin = now.hour * 60 + now.minute;
++  if (weekdayRule != null) {
++    final int wd = weekdayRule!['wd']; // 1..7 (thứ 2..CN)
++    final cur = today.weekday;
++    if (weekdayRule!['mode'] == 'auto') {
++      final diff = (wd - cur + 7) % 7;
++      date = _addDays(today, diff);
++      if (diff == 0 && sh != null && sh * 60 + sm <= nowMin) date = _addDays(today, 7);
++    } else {
++      final monday = _addDays(today, -(cur - 1));
++      date = _addDays(monday, (wd - 1) + (weekdayRule!['mode'] == 'next' ? 7 : 0));
++    }
++  }
++  if (date == null) {
++    date = today;
++    if (sh != null && sh * 60 + sm <= nowMin) date = _addDays(today, 1);
++  }
++
++  final allDay = sh == null;
++  DateTime start, end;
++  if (allDay) {
++    start = date!;
++    end = _addDays(date!, 1);
++  } else {
++    start = DateTime(date!.year, date!.month, date!.day, sh, sm);
++    end = eh != null
++        ? DateTime(date!.year, date!.month, date!.day, eh, em)
++        : start.add(Duration(minutes: durationMin ?? 60));
++    if (!end.isAfter(start)) end = start.add(const Duration(hours: 1));
++  }
++
++  // ---- Tên ----
++  final connect = RegExp(r'(?:^|\s)(luc|vao|vao luc|tu|den|toi|ngay|hom|buoi|khoang|tam|va|la|nhe|nha)\s*$');
++  final orig = c.orig;
++  final used = c.used;
++  for (int pass = 0; pass < 3; pass++) {
++    for (int i = 0; i < orig.length; i++) {
++      if (used[i] && (i == 0 || !used[i - 1])) {
++        final left = viStrip(orig.substring(0, i)).trimRight();
++        final origLeft = orig.substring(0, i).trimRight();
++        final mm = connect.firstMatch(left);
++        if (mm != null) {
++          final wlen = mm.group(1)!.length;
++          final word = origLeft.substring(origLeft.length - wlen);
++          if (mm.group(1) == 'toi' && !word.toLowerCase().contains('ớ') && word.toLowerCase() != 'toi') continue;
++          for (int k = origLeft.length - wlen; k < i; k++) {
++            used[k] = true;
++          }
++        }
++      }
++    }
++  }
++  final tb = StringBuffer();
++  for (int j = 0; j < orig.length; j++) {
++    tb.write(used[j] ? ' ' : orig[j]);
++  }
++  String title = tb
++      .toString()
++      .replaceAllMapped(RegExp(r'\s+([,.;!?])'), (m) => m.group(1)!)
++      .replaceAll(RegExp(r'\s{2,}'), ' ')
++      .trim();
++  title = cleanTitle(title);
++  if (title.isEmpty) title = 'Lịch hẹn';
++
++  return ParsedEvent(
++    title: title,
++    start: start,
++    end: end,
++    allDay: allDay,
++    reminders: reminders,
++    location: location,
++    hasDate: dateSpecified,
++    hasTime: hasTime,
++  );
++}
++
++String cleanTitle(String title) {
++  final lead = RegExp(
++      r'^(?:(?:hey|ê|ơi|nhớ|nhờ|giúp|làm ơn|làm on|hãy|bạn|app)\s+)*(?:(?:thêm|đặt|tạo|lên|ghi|ghi chú|lưu|thêm vào|đặt vào)\s+)?(?:(?:một\s+)?(?:lịch hẹn|lịch|cuộc hẹn|sự kiện|lời nhắc)\s+)?(?:(?:nhắc|báo)\s+(?:tôi|mình|em|anh|chị)\s+(?:là\s+)?)?(?:(?:tôi|mình|em|anh|chị|tui)\s+(?:có\s+)?(?:một\s+|cái\s+)?(?:(?:lịch hẹn|lịch|cuộc hẹn)\s+)?)?(?:(?:là|có|cần|phải)\s+)?',
++      caseSensitive: false);
++  final lead2 = RegExp(
++      r'^(?:(?:them|dat|tao|len|ghi|luu)\s+)?(?:(?:lich hen|lich|cuoc hen|su kien)\s+)?(?:(?:nhac|bao)\s+(?:toi|minh|em|anh|chi)\s+(?:la\s+)?)?(?:(?:toi|minh|tui)\s+(?:co\s+)?(?:(?:lich hen|lich|cuoc hen)\s+)?)?');
++  title = title.replaceFirst(lead, '');
++  final m2 = lead2.firstMatch(viStrip(title));
++  if (m2 != null && m2.group(0)!.isNotEmpty) title = title.substring(m2.group(0)!.length);
++  final edge = RegExp(r'^[\s,.;:\-]+|[\s,.;:\-]+$');
++  title = title.replaceAll(edge, '');
++  final trail = RegExp(
++      r'\s+(?:lúc|vào|vào lúc|ngày|nhé|nha|nhá|với|và|từ|đến|tới|ở|tại|giúp|giùm|đi|để|thì|là|trước|nhắc|nhắc tôi|nhắc mình|nhắc trước|cho tôi|giùm tôi)$',
++      caseSensitive: false);
++  for (int q = 0; q < 4; q++) {
++    title = title.replaceFirst(trail, '').replaceAll(RegExp(r'[\s,.;:\-]+$'), '');
++  }
++  title = title.replaceFirst(RegExp(r'^(?:lúc|vào|ngày|và|thì|là|có)\s+', caseSensitive: false), '').trim();
++  if (title.isNotEmpty) title = title[0].toUpperCase() + title.substring(1);
++  return title;
++}
++
++// ---------------- Tiền ----------------
++const Map<String, double> _unit = {
++  'trieu': 1e6, 'tr': 1e6, 'cu': 1e6, 'nghin': 1e3, 'ngan': 1e3, 'k': 1e3, 'lit': 1e5, 'xi': 1e5,
++  'chuc': 1e4, 'tram': 1e5, 'ty': 1e9, 'ti': 1e9, 'd': 1, 'dong': 1, 'vnd': 1,
++};
++
++final List<List<dynamic>> _cats = [
++  ['Thu nhập', RegExp(r'\b(nhan luong|luong|thuong|tien thuong|duoc cho|duoc tang|ban duoc|thu no|tien lai|hoa hong|nhan tien|nhan duoc)\b')],
++  ['Sức khoẻ', RegExp(r'\b(thuoc|kham|benh vien|nha khoa|nho rang|tram rang|bac si|xet nghiem|bao hiem|gym|phong tap)\b')],
++  ['Hoá đơn', RegExp(r'\b(tien dien|dien nuoc|tien nuoc|internet|wifi|tien mang|tien nha|thue nha|cuoc dien thoai|nap tien|nap card|truyen hinh|binh gas|hoc phi|tien hoc)\b')],
++  ['Du lịch', RegExp(r'\b(du lich|khach san|ve may bay|homestay|resort)\b')],
++  ['Đi lại', RegExp(r'\b(xang|grab|taxi|gui xe|ve xe|xe om|xe buyt|may bay|sua xe|rua xe|thay nhot|cau duong|ve tau)\b')],
++  ['Đi chợ', RegExp(r'\b(di cho|sieu thi|bach hoa xanh|winmart|coopmart|rau|thit|trai cay|do kho)\b')],
++  ['Ăn uống', RegExp(r'\b(an|uong|ca phe|cafe|cf|pho|com|bun|hu tieu|banh mi|banh|tra sua|tra da|nhau|bia|ruou|lau|nuong|do an|highlands|starbucks|kfc)\b')],
++  ['Mua sắm', RegExp(r'\b(mua|quan ao|ao|giay|dep|shopee|lazada|tiki|tiktok shop|my pham|do dung|sach)\b')],
++  ['Giải trí', RegExp(r'\b(phim|game|karaoke|netflix|spotify|youtube premium|xem)\b')],
++  ['Gia đình', RegExp(r'\b(me|bo|con|vo|chong|bieu|qua tang|tang qua|mung cuoi|dam cuoi|dam tang|di dam|sinh nhat|tu thien|cho muon|li xi)\b')],
++];
++
++ParsedMoney? parseMoney(String text, [DateTime? now]) {
++  now ??= DateTime.now();
++  final orig = normalizeSpeech(text).trim();
++  final t = viStrip(orig);
++  final re = RegExp(
++      r'(\d+(?:[.,]\d+)*)\s*(trieu|tr|cu|nghin|ngan|k|lit|xi|chuc|tram|ty|ti|dong|vnd|d)?(?![a-z])(?:\s*(ruoi|\d{1,3}(?![\d.,])))?(?:\s*(nghin|ngan|k|dong|d)(?![a-z]))?');
++  double? amount;
++  int bs = 0, be = 0;
++  for (final m in re.allMatches(t)) {
++    final raw = m.group(1)!;
++    final unit = m.group(2);
++    String? tail = m.group(3);
++    double v;
++    if (RegExp(r'^\d{1,3}([.,]\d{3})+$').hasMatch(raw)) {
++      v = double.parse(raw.replaceAll(RegExp(r'[.,]'), ''));
++    } else {
++      v = double.tryParse(raw.replaceAll(',', '.')) ?? 0;
++    }
++    if (unit == null) {
++      if (v < 1000 && m.group(4) == null) continue;
++      if (m.group(4) != null && RegExp(r'nghin|ngan|k').hasMatch(m.group(4)!)) v *= 1000;
++    } else {
++      if (unit == 'lit' && RegExp(r'^\s*(nuoc|xang|dau|sua)').hasMatch(t.substring(m.end))) continue;
++      final base = _unit[unit]!;
++      v = v * base;
++      if (tail == 'ruoi') {
++        v += base / 2;
++      } else if (tail != null) {
++        final tn = int.parse(tail);
++        if (m.group(4) != null && RegExp(r'nghin|ngan|k').hasMatch(m.group(4)!) && base >= 1e6) {
++          v = (double.tryParse(raw.replaceAll(',', '.')) ?? 0) * base + tn * 1000;
++        } else if (base >= 1e5) {
++          // "1 triệu 2" = 1.200.000, "1 triệu 250" = 1.250.000
++          int digits = (base == 1e6 ? 6 : base == 1e9 ? 9 : 5) - tail.length;
++          double mul = 1;
++          for (int i = 0; i < digits; i++) {
++            mul *= 10;
++          }
++          v += tn * mul;
++        }
++      }
++    }
++    v = v.roundToDouble();
++    if (v <= 0) continue;
++    amount = v;
++    bs = m.start;
++    be = m.end;
++    break;
++  }
++  if (amount == null) return null;
++  final rest = '${orig.substring(0, bs)} ${orig.substring(be)}'.replaceAll(RegExp(r'\s+'), ' ').trim();
++  final p = parseEvent(rest, now);
++  String reason = p.title == 'Lịch hẹn' ? '' : p.title;
++  reason = reason
++      .replaceFirst(
++          RegExp(r'^(?:(?:tôi|tui|mình|em)\s+)?(?:(?:đã|vừa|mới)\s+)?(?:(?:chi|tiêu|xài|trả|mất|hết|tốn|ghi|ghi chi|ghi thu)\s+)?(?:cho\s+)?',
++              caseSensitive: false),
++          '')
++      .replaceFirst(RegExp(r'\s+(?:hết|mất|tốn|là|giá|tổng|tổng cộng|khoảng|tầm|đồng|vnđ|nhé|nha)$', caseSensitive: false), '')
++      .trim();
++  final so = viStrip(orig);
++  String cat = 'Khác';
++  for (final c in _cats) {
++    if ((c[1] as RegExp).hasMatch(so)) {
++      cat = c[0] as String;
++      break;
++    }
++  }
++  bool income = cat == 'Thu nhập';
++  if (!income && RegExp(r'^(?:(?:toi|tui|minh)\s+)?(?:vua\s+|da\s+)?(?:nhan|duoc|thu)\b').hasMatch(so)) income = true;
++  if (income) cat = 'Thu nhập';
++  if (reason.isNotEmpty) reason = reason[0].toUpperCase() + reason.substring(1);
++  final d = p.hasDate ? p.start : now;
++  final future = p.hasDate && p.start.isAfter(now) && !(p.start.difference(now).inHours < 24 && !p.hasTime);
++  return ParsedMoney(
++    amount: amount,
++    reason: reason,
++    category: cat,
++    income: income,
++    date: DateTime(d.year, d.month, d.day, now.hour, now.minute),
++    future: future,
++  );
++}
++
++/// Câu này là chi tiêu ('money') hay lịch hẹn ('event')?
++String detectKind(String text, [DateTime? now]) {
++  text = normalizeSpeech(text);
++  final mo = parseMoney(text, now);
++  if (mo == null) return 'event';
++  final t = viStrip(text);
++  final hasUnit = RegExp(r'\d\s*(trieu|tr|cu|nghin|ngan|k|lit|xi|ty|ti|dong|vnd|d)(?![a-z])|\b(tien|tra|chi|tieu|xai|mua|het|mat|ton|gia)\b').hasMatch(t);
++  final eventCue = RegExp(r'\b(hop|hen|gap|lich|phong van|kham|nhac|deadline|sang mai|chieu mai|toi mai|thu (hai|ba|tu|nam|sau|bay)|chu nhat)\b').hasMatch(t);
++  if (!hasUnit && eventCue) return 'event';
++  if (mo.future &&
++      RegExp(r'\b(gio|h)\b|\d+h|\d+:\d+').hasMatch(t) &&
++      !RegExp(r'\b(da|vua|het|mat|ton)\b').hasMatch(t)) return 'event';
++  return 'money';
++}
+diff --git a/budget/lib/voice/voiceBridge.dart b/budget/lib/voice/voiceBridge.dart
+new file mode 100644
+index 0000000..c81a348
+--- /dev/null
++++ b/budget/lib/voice/voiceBridge.dart
+@@ -0,0 +1,100 @@
++import 'dart:async';
++import 'package:flutter/services.dart';
++
++/// Cầu nối tới code iOS (AppDelegate.swift → VoiceBridge): giọng nói, đọc to, Lịch iPhone.
++class VoiceBridge {
++  static const MethodChannel _ch = MethodChannel('vn.thong.voice');
++  static void Function(String text)? onPartial;
++  static void Function(String text)? onFinal;
++  static bool _init = false;
++
++  /// Dùng để chạy thử giao diện khi không có iPhone (null trên máy thật).
++  static Future<dynamic> Function(String method, dynamic args)? mock;
++
++  static Future<dynamic> _invoke(String method, [dynamic args]) {
++    if (mock != null) return mock!(method, args);
++    return _ch.invokeMethod(method, args);
++  }
++
++  static void _ensure() {
++    if (_init) return;
++    _init = true;
++    _ch.setMethodCallHandler((call) async {
++      if (call.method == 'onPartial') onPartial?.call((call.arguments ?? '').toString());
++      if (call.method == 'onFinal') onFinal?.call((call.arguments ?? '').toString());
++      return null;
++    });
++  }
++
++  static Future<void> start({String locale = 'vi-VN'}) async {
++    _ensure();
++    await _invoke('speechStart', {'locale': locale});
++  }
++
++  static Future<void> stop() async => _invoke('speechStop');
++
++  static Future<void> say(String text) async {
++    try {
++      await _invoke('say', {'text': text});
++    } catch (_) {}
++  }
++
++  static Future<void> openSettings() async => _invoke('openSettings');
++
++  static Future<bool> calRequest() async => (await _invoke('calRequest')) == true;
++
++  static Future<List<Map<String, dynamic>>> calList() async {
++    final r = await _invoke('calList');
++    return ((r ?? []) as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();
++  }
++
++  static Future<List<CalEvent>> calEvents(DateTime from, DateTime to, {List<String>? calendarIds}) async {
++    final r = await _invoke('calEvents', {
++      'from': from.millisecondsSinceEpoch.toDouble(),
++      'to': to.millisecondsSinceEpoch.toDouble(),
++      if (calendarIds != null) 'calendarIds': calendarIds,
++    });
++    return ((r ?? []) as List).map((e) => CalEvent.fromMap(Map<String, dynamic>.from(e as Map))).toList();
++  }
++
++  static Future<String?> calCreate({
++    required String title,
++    required DateTime start,
++    required DateTime end,
++    required bool allDay,
++    String location = '',
++    String notes = '',
++    List<int> alarms = const [],
++    String? calendarId,
++  }) async {
++    final r = await _invoke('calCreate', {
++      'title': title,
++      'start': start.millisecondsSinceEpoch.toDouble(),
++      'end': end.millisecondsSinceEpoch.toDouble(),
++      'allDay': allDay,
++      'location': location,
++      'notes': notes,
++      'alarms': alarms,
++      if (calendarId != null) 'calendarId': calendarId,
++    });
++    return r as String?;
++  }
++
++  static Future<bool> calDelete(String id) async => (await _invoke('calDelete', {'id': id})) == true;
++}
++
++class CalEvent {
++  final String id, title, calendar, location;
++  final DateTime start, end;
++  final bool allDay;
++  CalEvent(this.id, this.title, this.start, this.end, this.allDay, this.calendar, this.location);
++  factory CalEvent.fromMap(Map<String, dynamic> m) => CalEvent(
++        (m['id'] ?? '').toString(),
++        (m['title'] ?? '').toString(),
++        DateTime.fromMillisecondsSinceEpoch((m['start'] as num).toInt()),
++        DateTime.fromMillisecondsSinceEpoch((m['end'] as num).toInt()),
++        m['allDay'] == true,
++        (m['calendar'] ?? '').toString(),
++        (m['location'] ?? '').toString(),
++      );
++}
+diff --git a/budget/lib/voice/voicePage.dart b/budget/lib/voice/voicePage.dart
+new file mode 100644
+index 0000000..dd0b668
+--- /dev/null
++++ b/budget/lib/voice/voicePage.dart
+@@ -0,0 +1,1164 @@
++import 'dart:async';
++
++import 'package:budget/database/tables.dart';
++import 'package:budget/functions.dart';
++import 'package:budget/pages/addTransactionPage.dart';
++import 'package:budget/struct/databaseGlobal.dart';
++import 'package:budget/voice/viParser.dart';
++import 'package:budget/voice/voiceBridge.dart';
++import 'package:budget/widgets/openPopup.dart';
++import 'package:budget/widgets/util/appLinks.dart';
++import 'package:flutter/material.dart';
++import 'package:shared_preferences/shared_preferences.dart';
++
++/// Màn hình "Nói để ghi": một nút micro, tự nhận ra chi tiêu hay lịch hẹn.
++/// Chạy thử giao diện không cần cơ sở dữ liệu (null trên máy thật).
++Future<Transaction?> Function(Map<String, String?> params)? voiceSaveMoneyOverride;
++
++_VoicePageState? _activeVoicePage;
++
++/// Mở màn hình nói từ phím tắt / nhấn giữ icon. Nếu màn hình đã mở sẵn thì dùng lại
++/// (bật micro lại) thay vì chồng thêm màn hình mới.
++void openVoicePage(BuildContext context) {
++  final s = _activeVoicePage;
++  if (s != null && s.mounted) {
++    final voiceRoute = ModalRoute.of(s.context);
++    // đóng các màn hình đang đè lên màn hình nói (vd. đang sửa giao dịch)
++    if (voiceRoute != null && !voiceRoute.isCurrent) {
++      Navigator.of(s.context).popUntil((route) => route == voiceRoute);
++    }
++    s.restartFromShortcut();
++    return;
++  }
++  pushRoute(context, VoicePage());
++}
++
++class VoicePage extends StatefulWidget {
++  const VoicePage({super.key, this.autoStart = true, this.demoText});
++  final bool autoStart;
++  final String? demoText; // chỉ dùng khi chạy thử giao diện
++
++  @override
++  State<VoicePage> createState() => _VoicePageState();
++}
++
++enum _Mode { auto, money, event }
++
++const _weekdays = ['', 'Thứ 2', 'Thứ 3', 'Thứ 4', 'Thứ 5', 'Thứ 6', 'Thứ 7', 'Chủ nhật'];
++const _remOpts = [
++  [0, 'Đúng giờ'],
++  [10, '10 phút'],
++  [30, '30 phút'],
++  [60, '1 tiếng'],
++  [120, '2 tiếng'],
++  [1440, '1 ngày'],
++];
++const _remOptsAllDay = [
++  [900, '9h sáng hôm trước'],
++  [180, '9h tối hôm trước'],
++  [0, '0h ngày đó'],
++];
++
++// Danh mục tiếng Việt → mã danh mục mặc định của Cashew
++const Map<String, String> _catPk = {
++  'Ăn uống': '1',
++  'Đi chợ': '2',
++  'Mua sắm': '3',
++  'Đi lại': '4',
++  'Giải trí': '5',
++  'Hoá đơn': '6',
++  'Gia đình': '7',
++  'Du lịch': '10',
++  'Thu nhập': '11',
++};
++
++String _two(int n) => n.toString().padLeft(2, '0');
++String _hm(DateTime d) => '${_two(d.hour)}:${_two(d.minute)}';
++String _money(double v) {
++  final s = v.abs().round().toString();
++  final b = StringBuffer();
++  for (int i = 0; i < s.length; i++) {
++    if (i > 0 && (s.length - i) % 3 == 0) b.write('.');
++    b.write(s[i]);
++  }
++  return '${b.toString()} đ';
++}
++
++String _speakMoney(double v) {
++  v = v.abs();
++  if (v >= 1e6) {
++    final tr = v / 1e6;
++    return '${tr == tr.roundToDouble() ? tr.toInt() : tr.toStringAsFixed(1).replaceAll('.', ' phẩy ')} triệu';
++  }
++  if (v >= 1000 && v % 1000 == 0) return '${(v / 1000).toInt()} nghìn';
++  return '${v.toInt()} đồng';
++}
++
++String _dayLabel(DateTime d) {
++  final now = DateTime.now();
++  final t = DateTime(now.year, now.month, now.day);
++  final x = DateTime(d.year, d.month, d.day);
++  final diff = x.difference(t).inDays;
++  final base = '${_weekdays[x.weekday]}, ${_two(x.day)}/${_two(x.month)}';
++  if (diff == 0) return 'Hôm nay · $base';
++  if (diff == 1) return 'Ngày mai · $base';
++  if (diff == -1) return 'Hôm qua · $base';
++  return base;
++}
++
++String _speakTime(DateTime d) {
++  final h = d.hour, m = d.minute;
++  final per = h < 11 ? 'sáng' : h < 13 ? 'trưa' : h < 18 ? 'chiều' : 'tối';
++  final h12 = h > 12 ? h - 12 : (h == 0 ? 12 : h);
++  return '$h12 giờ${m > 0 ? ' $m' : ''} $per';
++}
++
++class _VoicePageState extends State<VoicePage> with SingleTickerProviderStateMixin {
++  late final AnimationController _pulse;
++  _Mode mode = _Mode.auto;
++  bool listening = false;
++  String transcript = '';
++  String hint = 'Bấm micro rồi nói.\nVí dụ: "ăn phở 50 nghìn" hoặc "3 giờ chiều mai họp với anh Nam"';
++  final TextEditingController typeCtrl = TextEditingController();
++
++  // Chi tiêu vừa lưu
++  Transaction? savedTx;
++  ParsedMoney? savedMoney;
++
++  // Lịch hẹn đang xem lại
++  ParsedEvent? ev;
++  List<int> reminders = [30, 0];
++  final TextEditingController titleCtrl = TextEditingController();
++  final TextEditingController locCtrl = TextEditingController();
++  List<CalEvent> overlaps = [], near = [];
++  DateTime? suggestStart;
++  bool checked = false;
++  bool busy = false;
++  String? lastEventId;
++  String? lastEventLabel;
++
++  // Cài đặt lịch
++  List<Map<String, dynamic>> calendars = [];
++  String? calendarId;
++  List<int> defaultReminders = [30, 0];
++  List<CalEvent> upcoming = [];
++  bool calAllowed = false;
++
++  void restartFromShortcut() {
++    if (listening) return;
++    setState(() {
++      ev = null;
++      savedTx = null;
++      savedMoney = null;
++      lastEventLabel = null;
++    });
++    startListening();
++  }
++
++  @override
++  void initState() {
++    super.initState();
++    _pulse = AnimationController(vsync: this, duration: const Duration(milliseconds: 1600))..repeat();
++    _activeVoicePage = this;
++    VoiceBridge.onPartial = (t) {
++      if (!mounted) return;
++      setState(() => transcript = t);
++    };
++    VoiceBridge.onFinal = (t) {
++      if (!mounted) return;
++      setState(() {
++        listening = false;
++        transcript = t;
++      });
++      if (t.trim().isNotEmpty) {
++        process(t);
++      } else {
++        setState(() => hint = 'Không nghe thấy gì, bấm micro và nói lại nhé.');
++      }
++    };
++    _loadPrefs();
++    if (widget.demoText != null) {
++      Future.delayed(const Duration(milliseconds: 300), () {
++        setState(() => transcript = widget.demoText!);
++        process(widget.demoText!);
++      });
++    } else if (widget.autoStart) {
++      Future.delayed(const Duration(milliseconds: 450), startListening);
++    }
++  }
++
++  @override
++  void dispose() {
++    if (_activeVoicePage == this) _activeVoicePage = null;
++    if (listening) VoiceBridge.stop();
++    VoiceBridge.onPartial = null;
++    VoiceBridge.onFinal = null;
++    _pulse.dispose();
++    super.dispose();
++  }
++
++  Future<void> _loadPrefs() async {
++    final p = await SharedPreferences.getInstance();
++    calendarId = p.getString('voice_calendar_id');
++    final r = p.getStringList('voice_reminders');
++    if (r != null) defaultReminders = r.map(int.parse).toList();
++    try {
++      calAllowed = await VoiceBridge.calRequest();
++      if (calAllowed) {
++        calendars = (await VoiceBridge.calList()).where((c) => c['writable'] == true).toList();
++        if (calendarId == null || !calendars.any((c) => c['id'] == calendarId)) {
++          // ưu tiên lịch của tài khoản Google (Gmail)
++          final g = calendars.where((c) => (c['source'] ?? '').toString().toLowerCase().contains('gmail') ||
++              (c['source'] ?? '').toString().toLowerCase().contains('google') ||
++              (c['title'] ?? '').toString().contains('@gmail.com'));
++          final d = calendars.where((c) => c['isDefault'] == true);
++          calendarId = g.isNotEmpty ? g.first['id'] : (d.isNotEmpty ? d.first['id'] : (calendars.isNotEmpty ? calendars.first['id'] : null));
++        }
++        await _loadUpcoming();
++      }
++    } catch (_) {}
++    if (mounted) setState(() {});
++  }
++
++  Future<void> _savePrefs() async {
++    final p = await SharedPreferences.getInstance();
++    if (calendarId != null) await p.setString('voice_calendar_id', calendarId!);
++    await p.setStringList('voice_reminders', defaultReminders.map((e) => e.toString()).toList());
++  }
++
++  Future<void> _loadUpcoming() async {
++    final now = DateTime.now();
++    upcoming = await VoiceBridge.calEvents(now, now.add(const Duration(days: 7)));
++    if (mounted) setState(() {});
++  }
++
++  Future<void> startListening() async {
++    if (listening) {
++      await VoiceBridge.stop();
++      return;
++    }
++    setState(() {
++      listening = true;
++      transcript = '';
++      hint = 'Đang nghe… nói xong dừng lại một chút.';
++    });
++    try {
++      await VoiceBridge.start();
++    } catch (e) {
++      setState(() {
++        listening = false;
++        hint = e is Exception || e is Error ? _errText(e) : e.toString();
++      });
++    }
++  }
++
++  String _errText(Object e) {
++    final s = e.toString();
++    if (s.contains('speech-denied') || s.contains('mic-denied')) {
++      return 'App chưa được cho phép dùng micro / nhận dạng giọng nói. Vào Cài đặt iPhone → Cashew để bật.';
++    }
++    return 'Không bật được micro: $s';
++  }
++
++  // ---------------- Xử lý câu nói ----------------
++  Future<void> process(String text) async {
++    final now = DateTime.now();
++    final kind = mode == _Mode.money
++        ? 'money'
++        : mode == _Mode.event
++            ? 'event'
++            : detectKind(text, now);
++    if (kind == 'money') {
++      await _saveMoney(text, now);
++    } else {
++      _showEvent(text, now);
++    }
++  }
++
++  Future<void> _saveMoney(String text, DateTime now) async {
++    final m = parseMoney(text, now);
++    if (m == null) {
++      setState(() => hint = 'Không nghe rõ số tiền. Thử nói lại, ví dụ "cà phê 35 nghìn".');
++      VoiceBridge.say('Không nghe rõ số tiền');
++      return;
++    }
++    setState(() {
++      ev = null;
++      busy = true;
++    });
++    final params = <String, String?>{
++      'amount': (m.income ? m.amount : -m.amount).toString(),
++      'title': m.reason,
++      'note': 'Ghi bằng giọng nói: "$text"',
++      'date': m.date.toIso8601String(),
++    };
++    final pk = _catPk[m.category];
++    if (pk != null) params['categoryPk'] = pk;
++    Transaction? t;
++    try {
++      t = voiceSaveMoneyOverride != null
++          ? await voiceSaveMoneyOverride!(params)
++          : await processAddTransactionFromParams(context, params);
++    } catch (e) {
++      setState(() => hint = 'Lỗi khi lưu: $e');
++    }
++    if (!mounted) return;
++    setState(() {
++      busy = false;
++      savedTx = t;
++      savedMoney = t == null ? null : m;
++      if (t != null) hint = 'Bấm micro để ghi tiếp.';
++    });
++    if (t != null) {
++      final day = m.date.day != now.day ? ', ${_dayLabel(m.date).split(' · ').first}' : '';
++      VoiceBridge.say('Đã ghi ${m.income ? 'thu' : 'chi'} ${_speakMoney(m.amount)}${m.reason.isNotEmpty ? ', ${m.reason}' : ''}$day');
++    }
++  }
++
++  Future<void> _undoMoney() async {
++    final t = savedTx;
++    if (t == null) return;
++    await database.deleteTransaction(t.transactionPk);
++    setState(() {
++      savedTx = null;
++      savedMoney = null;
++      hint = 'Đã xoá khoản vừa ghi.';
++    });
++  }
++
++  void _showEvent(String text, DateTime now) {
++    final e = parseEvent(text, now);
++    setState(() {
++      savedTx = null;
++      ev = e;
++      titleCtrl.text = e.title;
++      locCtrl.text = e.location;
++      reminders = e.reminders != null
++          ? List<int>.from(e.reminders!)
++          : (e.allDay ? [900, 180] : List<int>.from(defaultReminders));
++      overlaps = [];
++      near = [];
++      suggestStart = null;
++      checked = false;
++      hint = (!e.hasDate || !e.hasTime)
++          ? 'Không nghe rõ ${!e.hasDate ? 'ngày' : ''}${!e.hasDate && !e.hasTime ? ' / ' : ''}${!e.hasTime ? 'giờ' : ''}, kiểm tra lại rồi bấm Lưu.'
++          : 'Xem lại rồi bấm Lưu vào Lịch.';
++    });
++    // kiểm tra trùng ngay để báo sớm
++    _check();
++  }
++
++  Future<void> _check() async {
++    final e = ev;
++    if (e == null) return;
++    if (!calAllowed) {
++      calAllowed = await VoiceBridge.calRequest();
++      if (!calAllowed) {
++        setState(() => hint = 'App chưa được phép dùng Lịch. Vào Cài đặt iPhone → Cashew → Lịch → Toàn quyền truy cập.');
++        return;
++      }
++      await _loadPrefs();
++    }
++    final dayStart = DateTime(e.start.year, e.start.month, e.start.day);
++    final dayEnd = dayStart.add(const Duration(days: 1));
++    final evs = await VoiceBridge.calEvents(dayStart, dayEnd);
++    final o = <CalEvent>[], n = <CalEvent>[];
++    const nearMs = 30 * 60000;
++    if (!e.allDay) {
++      final s = e.start.millisecondsSinceEpoch, en = e.end.millisecondsSinceEpoch;
++      for (final x in evs) {
++        if (x.allDay) continue;
++        final xs = x.start.millisecondsSinceEpoch, xe = x.end.millisecondsSinceEpoch;
++        if (xs < en && xe > s) {
++          o.add(x);
++        } else if (xs < en + nearMs && xe > s - nearMs) {
++          n.add(x);
++        }
++      }
++    }
++    DateTime? sug;
++    if (o.isNotEmpty) {
++      final dur = e.end.difference(e.start);
++      final limit = DateTime(dayStart.year, dayStart.month, dayStart.day, 22);
++      for (var s = e.start.add(const Duration(minutes: 15)); !s.add(dur).isAfter(limit); s = s.add(const Duration(minutes: 15))) {
++        final clash = evs.any((x) => !x.allDay && x.start.isBefore(s.add(dur)) && x.end.isAfter(s));
++        if (!clash) {
++          sug = s;
++          break;
++        }
++      }
++    }
++    if (!mounted || ev != e) return;
++    setState(() {
++      overlaps = o;
++      near = n;
++      suggestStart = sug;
++      checked = true;
++    });
++    if (o.isNotEmpty) {
++      VoiceBridge.say('Chú ý, trùng giờ với ${o.map((x) => '${x.title} lúc ${_speakTime(x.start)}').join(', và ')}');
++    } else if (n.isNotEmpty) {
++      VoiceBridge.say('Lưu ý, sát giờ với ${n.map((x) => '${x.title} lúc ${_speakTime(x.start)}').join(', và ')}');
++    }
++  }
++
++  Future<void> _saveEvent() async {
++    final e = ev;
++    if (e == null) return;
++    setState(() => busy = true);
++    try {
++      e.title = titleCtrl.text.trim().isEmpty ? 'Lịch hẹn' : titleCtrl.text.trim();
++      final id = await VoiceBridge.calCreate(
++        title: e.title,
++        start: e.start,
++        end: e.allDay ? DateTime(e.start.year, e.start.month, e.start.day + 1) : e.end,
++        allDay: e.allDay,
++        location: locCtrl.text.trim(),
++        notes: transcript.isNotEmpty ? 'Tạo bằng giọng nói: "$transcript"' : '',
++        alarms: reminders,
++        calendarId: calendarId,
++      );
++      lastEventId = id;
++      lastEventLabel = '${e.title} · ${e.allDay ? _dayLabel(e.start) : '${_dayLabel(e.start)} lúc ${_hm(e.start)}'}';
++      VoiceBridge.say('Đã lưu ${e.title}, ${e.allDay ? _dayLabel(e.start).split(' · ').first : '${_speakTime(e.start)} ${_dayLabel(e.start).split(' · ').first}'}');
++      setState(() {
++        ev = null;
++        hint = 'Bấm micro để thêm tiếp.';
++      });
++      await _loadUpcoming();
++    } catch (err) {
++      setState(() => hint = 'Lỗi khi lưu lịch: $err');
++    }
++    if (mounted) setState(() => busy = false);
++  }
++
++  Future<void> _undoEvent() async {
++    if (lastEventId == null) return;
++    await VoiceBridge.calDelete(lastEventId!);
++    setState(() {
++      lastEventId = null;
++      lastEventLabel = null;
++      hint = 'Đã xoá lịch vừa lưu.';
++    });
++    await _loadUpcoming();
++  }
++
++  Future<void> _pickDate() async {
++    final e = ev!;
++    final d = await showDatePicker(
++      context: context,
++      initialDate: e.start,
++      firstDate: DateTime.now().subtract(const Duration(days: 365)),
++      lastDate: DateTime.now().add(const Duration(days: 365 * 3)),
++    );
++    if (d == null) return;
++    final dur = e.end.difference(e.start);
++    setState(() {
++      e.start = DateTime(d.year, d.month, d.day, e.start.hour, e.start.minute);
++      e.end = e.start.add(dur);
++      e.hasDate = true;
++    });
++    _check();
++  }
++
++  Future<void> _pickTime(bool isStart) async {
++    final e = ev!;
++    final base = isStart ? e.start : e.end;
++    final t = await showTimePicker(context: context, initialTime: TimeOfDay(hour: base.hour, minute: base.minute));
++    if (t == null) return;
++    setState(() {
++      if (isStart) {
++        final dur = e.allDay ? const Duration(hours: 1) : e.end.difference(e.start);
++        e.start = DateTime(e.start.year, e.start.month, e.start.day, t.hour, t.minute);
++        e.end = e.start.add(dur);
++        if (e.allDay) {
++          e.allDay = false;
++          reminders = List<int>.from(defaultReminders);
++        }
++      } else {
++        e.end = DateTime(e.start.year, e.start.month, e.start.day, t.hour, t.minute);
++        if (!e.end.isAfter(e.start)) e.end = e.start.add(const Duration(hours: 1));
++      }
++      e.hasTime = true;
++    });
++    _check();
++  }
++
++  // ---------------- Giao diện ----------------
++  // Bảng màu trắng + xanh pastel
++  static const _sky = Color(0xFF7EB6E8); // xanh pastel chính
++  static const _skyDeep = Color(0xFF4F8FD6); // xanh đậm hơn cho chữ/nút
++  static const _skySoft = Color(0xFFEAF3FD); // nền xanh rất nhạt
++  static const _ink = Color(0xFF1F2A3D); // chữ chính
++  static const _muted = Color(0xFF7A869A); // chữ phụ
++  static const _coral = Color(0xFFFF8A8A); // đang nghe
++  static const _mint = Color(0xFF5CC8A0); // thành công
++  static const _amber = Color(0xFFF5A623);
++
++  bool get _dark => Theme.of(context).brightness == Brightness.dark;
++  Color get _cardColor => _dark ? const Color(0xFF1E2633) : Colors.white;
++  Color get _text => _dark ? Colors.white : _ink;
++
++  List<BoxShadow> get _shadow => _dark
++      ? []
++      : [BoxShadow(color: const Color(0xFF4F8FD6).withOpacity(0.10), blurRadius: 24, offset: const Offset(0, 8))];
++
++  @override
++  Widget build(BuildContext context) {
++    final cs = Theme.of(context).colorScheme;
++    final idle = transcript.isEmpty && savedMoney == null && ev == null && lastEventLabel == null;
++    return Scaffold(
++      backgroundColor: _dark ? const Color(0xFF121821) : const Color(0xFFF6FAFF),
++      body: Container(
++        decoration: BoxDecoration(
++          gradient: LinearGradient(
++            begin: Alignment.topCenter,
++            end: Alignment.bottomCenter,
++            colors: _dark
++                ? [const Color(0xFF1B2636), const Color(0xFF121821)]
++                : [_skySoft, const Color(0xFFF6FAFF), Colors.white],
++            stops: _dark ? null : const [0, 0.45, 1],
++          ),
++        ),
++        child: SafeArea(
++          child: Column(children: [
++            _topBar(),
++            Expanded(
++              child: ListView(
++                padding: const EdgeInsets.fromLTRB(20, 4, 20, 40),
++                children: [
++                  _modeSwitch(),
++                  SizedBox(height: idle ? 28 : 12),
++                  _micButton(compact: !idle),
++                  const SizedBox(height: 22),
++                  _statusArea(idle),
++                  const SizedBox(height: 18),
++                  _typeBox(),
++                  if (busy)
++                    const Padding(padding: EdgeInsets.all(18), child: Center(child: CircularProgressIndicator(strokeWidth: 2.5))),
++                  if (savedTx != null && savedMoney != null) _moneyCard(cs),
++                  if (lastEventLabel != null && ev == null) _eventSavedCard(cs),
++                  if (ev != null) _eventCard(cs),
++                  const SizedBox(height: 22),
++                  _upcomingCard(cs),
++                ],
++              ),
++            ),
++          ]),
++        ),
++      ),
++    );
++  }
++
++  Widget _topBar() => Padding(
++        padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
++        child: Row(children: [
++          _roundIcon(Icons.arrow_back_ios_new_rounded, () => Navigator.of(context).maybePop()),
++          Expanded(
++            child: Column(children: [
++              Text('Nói để ghi', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: _text)),
++              Text('Chi tiêu · Lịch hẹn', style: TextStyle(fontSize: 12, color: _muted)),
++            ]),
++          ),
++          _roundIcon(Icons.tune_rounded, _openSettings),
++        ]),
++      );
++
++  Widget _roundIcon(IconData icon, VoidCallback onTap) => Material(
++        color: _cardColor,
++        shape: const CircleBorder(),
++        elevation: 0,
++        child: InkWell(
++          customBorder: const CircleBorder(),
++          onTap: onTap,
++          child: Container(
++            width: 42,
++            height: 42,
++            decoration: BoxDecoration(shape: BoxShape.circle, boxShadow: _shadow),
++            child: Icon(icon, size: 19, color: _dark ? Colors.white70 : _skyDeep),
++          ),
++        ),
++      );
++
++  Widget _modeSwitch() {
++    Widget seg(_Mode m, IconData icon, String label) {
++      final sel = mode == m;
++      return Expanded(
++        child: GestureDetector(
++          behavior: HitTestBehavior.opaque,
++          onTap: () => setState(() => mode = m),
++          child: AnimatedContainer(
++            duration: const Duration(milliseconds: 220),
++            curve: Curves.easeOut,
++            padding: const EdgeInsets.symmetric(vertical: 10),
++            decoration: BoxDecoration(
++              color: sel ? _sky : Colors.transparent,
++              borderRadius: BorderRadius.circular(14),
++              boxShadow: sel ? [BoxShadow(color: _sky.withOpacity(0.45), blurRadius: 12, offset: const Offset(0, 4))] : [],
++            ),
++            child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
++              Icon(icon, size: 17, color: sel ? Colors.white : _muted),
++              const SizedBox(width: 6),
++              Text(label,
++                  style: TextStyle(fontSize: 14, fontWeight: sel ? FontWeight.w700 : FontWeight.w500, color: sel ? Colors.white : _muted)),
++            ]),
++          ),
++        ),
++      );
++    }
++
++    return Container(
++      padding: const EdgeInsets.all(5),
++      decoration: BoxDecoration(color: _cardColor, borderRadius: BorderRadius.circular(18), boxShadow: _shadow),
++      child: Row(children: [
++        seg(_Mode.auto, Icons.auto_awesome_rounded, 'Tự nhận'),
++        seg(_Mode.money, Icons.account_balance_wallet_outlined, 'Chi tiêu'),
++        seg(_Mode.event, Icons.event_outlined, 'Lịch hẹn'),
++      ]),
++    );
++  }
++
++  Widget _micButton({bool compact = false}) {
++    final big = compact ? 92.0 : 120.0;
++    final box = compact ? 150.0 : 210.0;
++    final c1 = listening ? _coral : const Color(0xFF9CCBF5);
++    final c2 = listening ? const Color(0xFFFF6B81) : _skyDeep;
++    return Center(
++      child: SizedBox(
++        width: box,
++        height: box,
++        child: Stack(alignment: Alignment.center, children: [
++          // vòng sóng lan ra khi đang nghe
++          if (listening)
++            AnimatedBuilder(
++              animation: _pulse,
++              builder: (_, __) => Stack(alignment: Alignment.center, children: [
++                for (final k in [0.0, 0.5])
++                  Builder(builder: (_) {
++                    final v = (_pulse.value + k) % 1.0;
++                    return Container(
++                      width: big + 10 + (box - big - 10) * v,
++                      height: big + 10 + (box - big - 10) * v,
++                      decoration: BoxDecoration(shape: BoxShape.circle, color: _coral.withOpacity(0.28 * (1 - v))),
++                    );
++                  }),
++              ]),
++            )
++          else
++            Container(
++              width: big + 48,
++              height: big + 48,
++              decoration: BoxDecoration(shape: BoxShape.circle, color: _sky.withOpacity(_dark ? 0.12 : 0.16)),
++            ),
++          GestureDetector(
++            onTap: busy ? null : startListening,
++            child: AnimatedContainer(
++              duration: const Duration(milliseconds: 260),
++              curve: Curves.easeOutBack,
++              width: listening ? big + 8 : big,
++              height: listening ? big + 8 : big,
++              decoration: BoxDecoration(
++                shape: BoxShape.circle,
++                gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [c1, c2]),
++                boxShadow: [BoxShadow(color: c2.withOpacity(0.38), blurRadius: 28, offset: const Offset(0, 12))],
++              ),
++              child: Icon(listening ? Icons.stop_rounded : Icons.mic_rounded, size: compact ? 40 : 52, color: Colors.white),
++            ),
++          ),
++        ]),
++      ),
++    );
++  }
++
++  Widget _statusArea(bool idle) {
++    final label = listening ? 'Đang nghe…' : (busy ? 'Đang xử lý…' : (idle ? 'Chạm để nói' : 'Chạm micro để nói tiếp'));
++    return Column(children: [
++      Text(label,
++          style: TextStyle(
++              fontSize: 13, letterSpacing: 0.4, fontWeight: FontWeight.w600, color: listening ? const Color(0xFFFF6B81) : _skyDeep)),
++      const SizedBox(height: 10),
++      if (transcript.isNotEmpty)
++        Container(
++          width: double.infinity,
++          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
++          decoration: BoxDecoration(color: _cardColor, borderRadius: BorderRadius.circular(18), boxShadow: _shadow),
++          child: Text('“${normalizeSpeech(transcript)}”',
++              textAlign: TextAlign.center, style: TextStyle(fontSize: 18, height: 1.35, fontWeight: FontWeight.w600, color: _text)),
++        )
++      else if (idle) ...[
++        Text('Nói tự nhiên, app tự hiểu là chi tiêu hay lịch hẹn', textAlign: TextAlign.center, style: TextStyle(color: _muted, fontSize: 14)),
++        const SizedBox(height: 12),
++        Wrap(alignment: WrapAlignment.center, spacing: 8, runSpacing: 8, children: [
++          for (final s in const ['Ăn phở 50 nghìn', 'Đổ xăng 80k', '3 giờ chiều mai họp với anh Nam', 'Thứ 7 sinh nhật mẹ'])
++            GestureDetector(
++              onTap: busy
++                  ? null
++                  : () {
++                      setState(() => transcript = s);
++                      process(s);
++                    },
++              child: Container(
++                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
++                decoration: BoxDecoration(
++                  color: _dark ? const Color(0xFF223047) : _skySoft,
++                  borderRadius: BorderRadius.circular(20),
++                  border: Border.all(color: _sky.withOpacity(0.35)),
++                ),
++                child: Text(s, style: TextStyle(fontSize: 13, color: _dark ? Colors.white70 : _skyDeep, fontWeight: FontWeight.w500)),
++              ),
++            ),
++        ]),
++      ],
++      if (!idle && ev == null && hint.isNotEmpty && !hint.startsWith('Bấm micro')) ...[
++        const SizedBox(height: 8),
++        Text(hint, textAlign: TextAlign.center, style: TextStyle(color: _muted, fontSize: 13)),
++      ],
++    ]);
++  }
++
++  Widget _typeBox() => Container(
++        decoration: BoxDecoration(color: _cardColor, borderRadius: BorderRadius.circular(18), boxShadow: _shadow),
++        child: TextField(
++          controller: typeCtrl,
++          textInputAction: TextInputAction.send,
++          style: TextStyle(color: _text),
++          decoration: InputDecoration(
++            hintText: 'Hoặc gõ vào đây…',
++            hintStyle: TextStyle(color: _muted),
++            prefixIcon: Icon(Icons.keyboard_outlined, color: _muted, size: 20),
++            border: InputBorder.none,
++            contentPadding: const EdgeInsets.symmetric(vertical: 16),
++            suffixIcon: Padding(
++              padding: const EdgeInsets.all(6),
++              child: Material(
++                color: _sky,
++                borderRadius: BorderRadius.circular(12),
++                child: InkWell(
++                  borderRadius: BorderRadius.circular(12),
++                  onTap: _submitTyped,
++                  child: const SizedBox(width: 40, height: 40, child: Icon(Icons.arrow_upward_rounded, color: Colors.white, size: 20)),
++                ),
++              ),
++            ),
++          ),
++          onSubmitted: (_) => _submitTyped(),
++        ),
++      );
++
++  void _submitTyped() {
++    final t = typeCtrl.text.trim();
++    if (t.isEmpty) return;
++    FocusScope.of(context).unfocus();
++    setState(() => transcript = t);
++    typeCtrl.clear();
++    process(t);
++  }
++
++  Widget _card(ColorScheme cs, List<Widget> children, {Color? color}) => Container(
++        margin: const EdgeInsets.only(top: 16),
++        padding: const EdgeInsets.all(18),
++        decoration: BoxDecoration(color: color ?? _cardColor, borderRadius: BorderRadius.circular(22), boxShadow: _shadow),
++        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: children),
++      );
++
++  Widget _badge(IconData icon, Color c) => Container(
++        width: 40,
++        height: 40,
++        decoration: BoxDecoration(color: c.withOpacity(0.15), borderRadius: BorderRadius.circular(12)),
++        child: Icon(icon, color: c, size: 22),
++      );
++
++  static const Map<String, IconData> _catIcon = {
++    'Ăn uống': Icons.restaurant_rounded,
++    'Đi chợ': Icons.local_grocery_store_rounded,
++    'Mua sắm': Icons.shopping_bag_rounded,
++    'Đi lại': Icons.directions_car_rounded,
++    'Giải trí': Icons.movie_rounded,
++    'Hoá đơn': Icons.receipt_long_rounded,
++    'Gia đình': Icons.favorite_rounded,
++    'Du lịch': Icons.flight_rounded,
++    'Thu nhập': Icons.savings_rounded,
++    'Sức khoẻ': Icons.medical_services_rounded,
++  };
++
++  Widget _sectionTitle(String t, {Widget? trailing}) => Row(children: [
++        Expanded(child: Text(t, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: _text))),
++        if (trailing != null) trailing,
++      ]);
++
++  Widget _moneyCard(ColorScheme cs) {
++    final m = savedMoney!;
++    final c = m.income ? _mint : const Color(0xFFF07C8C);
++    return _card(cs, [
++      Row(children: [
++        Icon(Icons.check_circle_rounded, color: _mint, size: 18),
++        const SizedBox(width: 6),
++        Text('Đã ghi vào sổ chi tiêu', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: _mint)),
++      ]),
++      const SizedBox(height: 14),
++      Row(children: [
++        _badge(_catIcon[m.category] ?? Icons.category_rounded, _skyDeep),
++        const SizedBox(width: 12),
++        Expanded(
++          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
++            Text(m.reason.isNotEmpty ? m.reason : m.category,
++                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: _text), maxLines: 2, overflow: TextOverflow.ellipsis),
++            const SizedBox(height: 2),
++            Text('${m.category} · ${_dayLabel(m.date)}', style: TextStyle(fontSize: 12.5, color: _muted)),
++          ]),
++        ),
++        Text('${m.income ? '+' : '−'}${_money(m.amount)}', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: c)),
++      ]),
++      const SizedBox(height: 16),
++      Row(children: [
++        Expanded(
++          child: OutlinedButton.icon(
++            style: _softBtn(),
++            icon: const Icon(Icons.edit_outlined, size: 18),
++            label: const Text('Sửa'),
++            onPressed: () => pushRoute(context, AddTransactionPage(transaction: savedTx, routesToPopAfterDelete: RoutesToPopAfterDelete.One)),
++          ),
++        ),
++        const SizedBox(width: 10),
++        Expanded(
++          child: OutlinedButton.icon(
++            style: _softBtn(),
++            icon: const Icon(Icons.undo_rounded, size: 18),
++            label: const Text('Huỷ khoản này'),
++            onPressed: _undoMoney,
++          ),
++        ),
++      ]),
++    ]);
++  }
++
++  ButtonStyle _softBtn() => OutlinedButton.styleFrom(
++        foregroundColor: _dark ? Colors.white : _skyDeep,
++        side: BorderSide(color: _sky.withOpacity(0.5)),
++        padding: const EdgeInsets.symmetric(vertical: 12),
++        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
++      );
++
++  ButtonStyle _mainBtn([Color? c]) => FilledButton.styleFrom(
++        backgroundColor: c ?? _skyDeep,
++        foregroundColor: Colors.white,
++        padding: const EdgeInsets.symmetric(vertical: 15),
++        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
++        textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
++      );
++
++  Widget _eventSavedCard(ColorScheme cs) => _card(cs, [
++        Row(children: [
++          _badge(Icons.event_available_rounded, _mint),
++          const SizedBox(width: 12),
++          Expanded(
++            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
++              Text('Đã lưu vào Lịch', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: _mint)),
++              const SizedBox(height: 2),
++              Text(lastEventLabel!, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: _text)),
++            ]),
++          ),
++          if (lastEventId != null)
++            TextButton(
++              onPressed: _undoEvent,
++              style: TextButton.styleFrom(foregroundColor: _muted),
++              child: const Text('Hoàn tác'),
++            ),
++        ]),
++      ]);
++
++  Widget _pill({required IconData icon, required String label, VoidCallback? onTap, bool selected = false}) => GestureDetector(
++        onTap: onTap,
++        child: Container(
++          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
++          decoration: BoxDecoration(
++            color: selected ? _sky : (_dark ? const Color(0xFF223047) : _skySoft),
++            borderRadius: BorderRadius.circular(12),
++          ),
++          child: Row(mainAxisSize: MainAxisSize.min, children: [
++            Icon(icon, size: 16, color: selected ? Colors.white : _skyDeep),
++            const SizedBox(width: 6),
++            Text(label,
++                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: selected ? Colors.white : (_dark ? Colors.white : _ink))),
++          ]),
++        ),
++      );
++
++  InputDecoration _fieldDeco(String label, IconData icon) => InputDecoration(
++        labelText: label,
++        labelStyle: TextStyle(color: _muted),
++        prefixIcon: Icon(icon, size: 20, color: _sky),
++        filled: true,
++        fillColor: _dark ? const Color(0xFF223047) : const Color(0xFFF5F9FE),
++        isDense: true,
++        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
++        border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
++        focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: const BorderSide(color: _sky, width: 1.5)),
++      );
++
++  Widget _eventCard(ColorScheme cs) {
++    final e = ev!;
++    final opts = e.allDay ? _remOptsAllDay : _remOpts;
++    final chips = [
++      ...opts,
++      ...reminders.where((r) => !opts.any((o) => o[0] == r)).map((r) => [r, r % 1440 == 0 ? '${r ~/ 1440} ngày' : r % 60 == 0 ? '${r ~/ 60} tiếng' : '$r phút']),
++    ];
++    return _card(cs, [
++      Row(children: [
++        _badge(Icons.event_note_rounded, _skyDeep),
++        const SizedBox(width: 12),
++        Expanded(
++          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
++            Text('Lịch hẹn mới', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: _text)),
++            Text('Kiểm tra lại rồi bấm Lưu', style: TextStyle(fontSize: 12.5, color: _muted)),
++          ]),
++        ),
++      ]),
++      const SizedBox(height: 16),
++      TextField(controller: titleCtrl, style: TextStyle(color: _text, fontWeight: FontWeight.w600), decoration: _fieldDeco('Việc', Icons.edit_note_rounded)),
++      const SizedBox(height: 12),
++      Wrap(spacing: 8, runSpacing: 8, children: [
++        _pill(icon: Icons.calendar_today_rounded, label: _dayLabel(e.start), onTap: _pickDate),
++        if (!e.allDay) _pill(icon: Icons.schedule_rounded, label: '${_hm(e.start)} – ${_hm(e.end)}', onTap: () => _pickTime(true)),
++        if (!e.allDay) _pill(icon: Icons.timelapse_rounded, label: 'Giờ kết thúc', onTap: () => _pickTime(false)),
++        _pill(
++          icon: Icons.wb_sunny_outlined,
++          label: 'Cả ngày',
++          selected: e.allDay,
++          onTap: () {
++            final v = !e.allDay;
++            setState(() {
++              e.allDay = v;
++              if (v) {
++                e.start = DateTime(e.start.year, e.start.month, e.start.day);
++                e.end = e.start.add(const Duration(days: 1));
++                reminders = [900, 180];
++              } else {
++                e.start = DateTime(e.start.year, e.start.month, e.start.day, 9);
++                e.end = e.start.add(const Duration(hours: 1));
++                reminders = List<int>.from(defaultReminders);
++              }
++            });
++            _check();
++          },
++        ),
++      ]),
++      const SizedBox(height: 12),
++      TextField(controller: locCtrl, style: TextStyle(color: _text), decoration: _fieldDeco('Địa điểm (không bắt buộc)', Icons.place_outlined)),
++      const SizedBox(height: 16),
++      Row(children: [
++        Icon(Icons.notifications_none_rounded, size: 17, color: _muted),
++        const SizedBox(width: 6),
++        Text('Nhắc trước', style: TextStyle(color: _muted, fontSize: 13, fontWeight: FontWeight.w600)),
++      ]),
++      const SizedBox(height: 8),
++      Wrap(spacing: 6, runSpacing: 6, children: [
++        for (final o in chips)
++          GestureDetector(
++            onTap: () => setState(() => reminders.contains(o[0]) ? reminders.remove(o[0]) : reminders.add(o[0] as int)),
++            child: AnimatedContainer(
++              duration: const Duration(milliseconds: 180),
++              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
++              decoration: BoxDecoration(
++                color: reminders.contains(o[0]) ? _sky : Colors.transparent,
++                borderRadius: BorderRadius.circular(20),
++                border: Border.all(color: reminders.contains(o[0]) ? _sky : _sky.withOpacity(0.45)),
++              ),
++              child: Text(o[1] as String,
++                  style: TextStyle(
++                      fontSize: 13,
++                      fontWeight: FontWeight.w600,
++                      color: reminders.contains(o[0]) ? Colors.white : (_dark ? Colors.white70 : _skyDeep))),
++            ),
++          ),
++      ]),
++      if (overlaps.isNotEmpty) _warn(cs, 'Trùng giờ với', overlaps, const Color(0xFFF07C8C), Icons.error_outline_rounded),
++      if (overlaps.isEmpty && near.isNotEmpty) _warn(cs, 'Sát giờ (cách dưới 30 phút)', near, _amber, Icons.access_time_rounded),
++      const SizedBox(height: 18),
++      if (suggestStart != null) ...[
++        SizedBox(
++          width: double.infinity,
++          child: FilledButton.icon(
++            style: _mainBtn(_mint),
++            icon: const Icon(Icons.auto_fix_high_rounded, size: 18),
++            onPressed: busy
++                ? null
++                : () {
++                    final dur = e.end.difference(e.start);
++                    e.start = suggestStart!;
++                    e.end = e.start.add(dur);
++                    _saveEvent();
++                  },
++            label: Text('Dời sang ${_hm(suggestStart!)}–${_hm(suggestStart!.add(e.end.difference(e.start)))} (đang trống)'),
++          ),
++        ),
++        const SizedBox(height: 10),
++      ],
++      SizedBox(
++        width: double.infinity,
++        child: overlaps.isNotEmpty || near.isNotEmpty
++            ? OutlinedButton(style: _softBtn(), onPressed: busy ? null : _saveEvent, child: const Text('Vẫn lưu giờ này'))
++            : FilledButton.icon(
++                style: _mainBtn(),
++                icon: const Icon(Icons.check_rounded, size: 20),
++                onPressed: busy ? null : _saveEvent,
++                label: const Text('Lưu vào Lịch'),
++              ),
++      ),
++      const SizedBox(height: 4),
++      Center(
++        child: TextButton(
++          style: TextButton.styleFrom(foregroundColor: _muted),
++          onPressed: () => setState(() => ev = null),
++          child: const Text('Huỷ'),
++        ),
++      ),
++    ]);
++  }
++
++  Widget _warn(ColorScheme cs, String title, List<CalEvent> list, Color c, IconData icon) => Container(
++        width: double.infinity,
++        margin: const EdgeInsets.only(top: 14),
++        padding: const EdgeInsets.all(14),
++        decoration: BoxDecoration(color: c.withOpacity(0.10), borderRadius: BorderRadius.circular(14)),
++        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
++          Icon(icon, color: c, size: 20),
++          const SizedBox(width: 10),
++          Expanded(
++            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
++              Text(title, style: TextStyle(fontWeight: FontWeight.w700, color: c)),
++              const SizedBox(height: 4),
++              for (final x in list)
++                Padding(
++                  padding: const EdgeInsets.only(top: 2),
++                  child: Text('${x.allDay ? 'Cả ngày' : '${_hm(x.start)}–${_hm(x.end)}'}  ·  ${x.title}', style: TextStyle(color: _text, fontSize: 13.5)),
++                ),
++            ]),
++          ),
++        ]),
++      );
++
++  Widget _upcomingCard(ColorScheme cs) {
++    final children = <Widget>[
++      _sectionTitle('Lịch 7 ngày tới',
++          trailing: InkWell(
++            borderRadius: BorderRadius.circular(20),
++            onTap: _loadUpcoming,
++            child: Padding(padding: const EdgeInsets.all(6), child: Icon(Icons.refresh_rounded, size: 20, color: _sky)),
++          )),
++    ];
++    if (!calAllowed) {
++      children.add(Padding(
++        padding: const EdgeInsets.only(top: 8),
++        child: Text('Chưa được phép đọc Lịch. Nói một lịch hẹn để app xin quyền, hoặc bật trong Cài đặt iPhone → Cashew → Lịch.',
++            style: TextStyle(color: _muted, fontSize: 13.5)),
++      ));
++    } else if (upcoming.isEmpty) {
++      children.add(Padding(
++        padding: const EdgeInsets.symmetric(vertical: 18),
++        child: Center(
++          child: Column(children: [
++            Icon(Icons.event_available_outlined, size: 34, color: _sky.withOpacity(0.7)),
++            const SizedBox(height: 6),
++            Text('Tuần này rảnh, chưa có lịch nào', style: TextStyle(color: _muted, fontSize: 13.5)),
++          ]),
++        ),
++      ));
++    } else {
++      String last = '';
++      for (final x in upcoming) {
++        final d = _dayLabel(x.start);
++        if (d != last) {
++          children.add(Padding(
++            padding: const EdgeInsets.only(top: 14, bottom: 6),
++            child: Text(d.toUpperCase(), style: TextStyle(fontSize: 11.5, letterSpacing: 0.6, fontWeight: FontWeight.w700, color: _muted)),
++          ));
++          last = d;
++        }
++        children.add(Container(
++          margin: const EdgeInsets.only(bottom: 8),
++          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
++          decoration: BoxDecoration(
++            color: _dark ? const Color(0xFF223047) : const Color(0xFFF5F9FE),
++            borderRadius: BorderRadius.circular(14),
++          ),
++          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
++            Container(width: 4, height: 36, decoration: BoxDecoration(color: _sky, borderRadius: BorderRadius.circular(4))),
++            const SizedBox(width: 12),
++            SizedBox(
++              width: 92,
++              child: Text(x.allDay ? 'Cả ngày' : '${_hm(x.start)}\n${_hm(x.end)}',
++                  style: TextStyle(color: _skyDeep, fontWeight: FontWeight.w700, fontSize: 13, height: 1.3)),
++            ),
++            Expanded(
++              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
++                Text(x.title, style: TextStyle(fontWeight: FontWeight.w600, color: _text, fontSize: 14.5)),
++                if (x.location.isNotEmpty)
++                  Padding(
++                    padding: const EdgeInsets.only(top: 2),
++                    child: Row(children: [
++                      Icon(Icons.place_outlined, size: 13, color: _muted),
++                      const SizedBox(width: 3),
++                      Expanded(child: Text(x.location, style: TextStyle(fontSize: 12.5, color: _muted), overflow: TextOverflow.ellipsis)),
++                    ]),
++                  ),
++              ]),
++            ),
++          ]),
++        ));
++      }
++    }
++    return _card(cs, children);
++  }
++
++  void _openSettings() {
++    showModalBottomSheet(
++      context: context,
++      isScrollControlled: true,
++      builder: (ctx) => StatefulBuilder(builder: (ctx, setS) {
++        return SafeArea(
++          child: Padding(
++            padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
++            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
++              const Text('Cài đặt lịch hẹn', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
++              const SizedBox(height: 12),
++              const Text('Lưu vào lịch'),
++              if (calendars.isEmpty)
++                const Text('Chưa đọc được lịch nào. Hãy thêm tài khoản Google: Cài đặt iPhone → Lịch → Tài khoản.')
++              else
++                DropdownButton<String>(
++                  isExpanded: true,
++                  value: calendarId,
++                  items: [
++                    for (final c in calendars)
++                      DropdownMenuItem(value: c['id'] as String, child: Text('${c['title']}  (${c['source']})', overflow: TextOverflow.ellipsis)),
++                  ],
++                  onChanged: (v) {
++                    setS(() => calendarId = v);
++                    setState(() {});
++                    _savePrefs();
++                  },
++                ),
++              const SizedBox(height: 12),
++              const Text('Nhắc mặc định'),
++              const SizedBox(height: 6),
++              Wrap(spacing: 6, runSpacing: 6, children: [
++                for (final o in _remOpts)
++                  FilterChip(
++                    label: Text(o[1] as String),
++                    selected: defaultReminders.contains(o[0]),
++                    onSelected: (v) {
++                      setS(() => v ? defaultReminders.add(o[0] as int) : defaultReminders.remove(o[0]));
++                      _savePrefs();
++                    },
++                  ),
++              ]),
++              const SizedBox(height: 12),
++              TextButton.icon(icon: const Icon(Icons.open_in_new_rounded), label: const Text('Mở Cài đặt iPhone (quyền micro, lịch)'), onPressed: VoiceBridge.openSettings),
++            ]),
++          ),
++        );
++      }),
++    );
++  }
++}
+diff --git a/budget/lib/widgets/navigationFramework.dart b/budget/lib/widgets/navigationFramework.dart
+index 97f74c5..43245e9 100644
+--- a/budget/lib/widgets/navigationFramework.dart
++++ b/budget/lib/widgets/navigationFramework.dart
+@@ -41,6 +41,7 @@ import 'package:budget/widgets/bottomNavBar.dart';
+ import 'package:budget/widgets/button.dart';
+ import 'package:budget/widgets/categoryIcon.dart';
+ import 'package:budget/widgets/fab.dart';
++import 'package:budget/voice/voicePage.dart';
+ import 'package:budget/widgets/framework/popupFramework.dart';
+ import 'package:budget/widgets/iconButtonScaled.dart';
+ import 'package:budget/widgets/importDB.dart';
+@@ -517,11 +518,27 @@ class PageNavigationFrameworkState extends State<PageNavigationFramework> {
+           ),
+           child: AnimateFAB(
+             key: ValueKey(1),
+-            fab: AddFAB(
+-              tooltip: "add-transaction".tr(),
+-              openPage: AddTransactionPage(
+-                routesToPopAfterDelete: RoutesToPopAfterDelete.None,
+-              ),
++            fab: Column(
++              mainAxisSize: MainAxisSize.min,
++              crossAxisAlignment: CrossAxisAlignment.end,
++              children: [
++                // Nút nói: ghi chi tiêu / lịch hẹn bằng giọng nói
++                FAB(
++                  tooltip: "Nói để ghi",
++                  iconData: Icons.mic_rounded,
++                  isOutlined: true,
++                  openPage: VoicePage(),
++                  fabSize: getIsFullScreen(context) == false ? 52 : 60,
++                  borderRadius: getIsFullScreen(context) == false ? 16 : 20,
++                ),
++                SizedBox(height: 12),
++                AddFAB(
++                  tooltip: "add-transaction".tr(),
++                  openPage: AddTransactionPage(
++                    routesToPopAfterDelete: RoutesToPopAfterDelete.None,
++                  ),
++                ),
++              ],
+             ),
+             condition: [0, 1, 2, 14].contains(currentPage),
+           ),
+diff --git a/budget/lib/widgets/util/appLinks.dart b/budget/lib/widgets/util/appLinks.dart
+index 8a4af9b..6e2ba34 100644
+--- a/budget/lib/widgets/util/appLinks.dart
++++ b/budget/lib/widgets/util/appLinks.dart
+@@ -4,6 +4,7 @@ import 'package:budget/database/tables.dart';
+ import 'package:budget/functions.dart';
+ import 'package:budget/pages/addEmailTemplate.dart';
+ import 'package:budget/pages/addTransactionPage.dart';
++import 'package:budget/voice/voicePage.dart';
+ import 'package:budget/pages/autoTransactionsPageEmail.dart';
+ import 'package:budget/struct/databaseGlobal.dart';
+ import 'package:budget/struct/settings.dart';
+@@ -282,6 +283,12 @@ Future executeAppLink(BuildContext? context, Uri uri,
+   String endPoint = getApiEndpoint(uri);
+   Map<String, String> params = parseAppLink(uri);
+ 
++  // cashewvoice://voice → mở thẳng màn hình "Nói để ghi" (dùng cho Phím tắt / Chạm vào mặt sau)
++  if (uri.scheme == "cashewvoice" || endPoint == "voice") {
++    if (context != null) openVoicePage(context);
++    return;
++  }
++
+   // Note these URIs must be unique from the launch from widget URIs!
+   switch (endPoint) {
+     case "addTransaction":
