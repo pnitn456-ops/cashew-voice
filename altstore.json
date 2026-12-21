@@ -27,6 +27,15 @@
       },
       "versions": [
         {
+          "version": "5.5.5",
+          "buildVersion": "421",
+          "date": "2026-12-21T17:32:25Z",
+          "localizedDescription": "Câu bắt đầu bằng nhận/được/thu/thêm là khoản thu",
+          "downloadURL": "https://github.com/pnitn456-ops/cashew-voice/releases/download/b421/CashewVoice.ipa",
+          "size": 28394177,
+          "minOSVersion": "13.0"
+        },
+        {
           "version": "5.4.3",
           "buildVersion": "417",
           "date": "2026-12-21T16:34:05Z",
