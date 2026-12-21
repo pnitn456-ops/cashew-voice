@@ -2,6 +2,7 @@
 import datetime, json, os, plistlib, sys
 
 src, info_path, ipa, url, icon, notes = sys.argv[1:7]
+notes = notes.strip().splitlines()[0] if notes.strip() else 'Bản mới'
 info = plistlib.load(open(info_path, 'rb'))
 privacy = {k: v for k, v in info.items() if k.endswith('UsageDescription')}
 
@@ -28,7 +29,7 @@ app.update({
 v = {
     'version': info['CFBundleShortVersionString'],
     'buildVersion': info['CFBundleVersion'],
-    'date': datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
+    'date': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
     'localizedDescription': notes,
     'downloadURL': url,
     'size': os.path.getsize(ipa),

@@ -30,7 +30,7 @@
           "version": "5.4.3",
           "buildVersion": "417",
           "date": "2026-12-21T16:34:05Z",
-          "localizedDescription": "Cashew + nói để ghi: bản vá, build tự động, nguồn AltStore\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_012JNGC1b19w6invFcSRJ4pU",
+          "localizedDescription": "Giao diện trắng + xanh pastel, màn hình \"Nói để ghi\" làm lại; sửa lỗi nói \"8 giờ 30\" bị hiểu thành tiền.",
           "downloadURL": "https://github.com/pnitn456-ops/cashew-voice/releases/download/b417/CashewVoice.ipa",
           "size": 28391971,
           "minOSVersion": "13.0"
