@@ -44,7 +44,7 @@ jobs:
           xcodebuild -version
           flutter pub get
           (cd ios && pod install --repo-update)
-          flutter build ios --release --no-codesign --build-name=5.4.3 --build-number=$BUILD
+          flutter build ios --release --no-codesign --build-name=5.5.$GITHUB_RUN_NUMBER --build-number=$BUILD
           rm -rf Payload && mkdir Payload
           cp -R build/ios/iphoneos/Runner.app Payload/
           zip -qry "$GITHUB_WORKSPACE/CashewVoice.ipa" Payload
