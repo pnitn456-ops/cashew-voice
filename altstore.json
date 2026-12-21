@@ -30,7 +30,7 @@
           "version": "5.5.5",
           "buildVersion": "421",
           "date": "2026-12-21T17:32:25Z",
-          "localizedDescription": "Câu bắt đầu bằng nhận/được/thu/thêm là khoản thu",
+          "localizedDescription": "Sửa lỗi văng khi bấm Open trong AltStore; nhận đúng khoản thu/chi hơn (câu bắt đầu bằng nhận/được/thu/thêm là khoản thu, không nhầm \"bình thường\" với \"thưởng\").",
           "downloadURL": "https://github.com/pnitn456-ops/cashew-voice/releases/download/b421/CashewVoice.ipa",
           "size": 28394177,
           "minOSVersion": "13.0"
