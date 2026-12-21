@@ -1,0 +1,41 @@
+{
+  "name": "Cashew của Thong",
+  "subtitle": "Chi tiêu + lịch hẹn bằng giọng nói",
+  "tintColor": "#7EB6E8",
+  "news": [],
+  "apps": [
+    {
+      "name": "Cashew",
+      "bundleIdentifier": "vn.thong.cashew",
+      "developerName": "Thong",
+      "subtitle": "Nói để ghi chi tiêu và lịch hẹn",
+      "localizedDescription": "Cashew (mã nguồn mở, GPL-3) thêm nút micro: nói chi tiêu hoặc lịch hẹn, app tự ghi.",
+      "iconURL": "https://raw.githubusercontent.com/pnitn456-ops/cashew-voice/main/icon.png",
+      "tintColor": "#7EB6E8",
+      "category": "utilities",
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSCalendarsFullAccessUsageDescription": "Lưu lịch hẹn vào Lịch (đồng bộ Google Calendar) và kiểm tra trùng giờ",
+          "NSCalendarsUsageDescription": "Lưu lịch hẹn vào Lịch (đồng bộ Google Calendar) và kiểm tra trùng giờ",
+          "NSCameraUsageDescription": "Cashew uses the camera to capture a photo to be used as a transaction attachment",
+          "NSFaceIDUsageDescription": "Lock the application",
+          "NSMicrophoneUsageDescription": "Dùng micro để bạn nói chi tiêu và lịch hẹn",
+          "NSPhotoLibraryUsageDescription": "Cashew uses photos to attach to a transaction entry",
+          "NSSpeechRecognitionUsageDescription": "Chuyển giọng nói tiếng Việt thành chữ để ghi chi tiêu và lịch hẹn"
+        }
+      },
+      "versions": [
+        {
+          "version": "5.4.3",
+          "buildVersion": "417",
+          "date": "2026-12-21T16:34:05Z",
+          "localizedDescription": "Cashew + nói để ghi: bản vá, build tự động, nguồn AltStore\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_012JNGC1b19w6invFcSRJ4pU",
+          "downloadURL": "https://github.com/pnitn456-ops/cashew-voice/releases/download/b417/CashewVoice.ipa",
+          "size": 28391971,
+          "minOSVersion": "13.0"
+        }
+      ]
+    }
+  ]
+}
