@@ -469,7 +469,7 @@ index 313d0dc..464ee21 100644
  
 diff --git a/budget/lib/voice/viParser.dart b/budget/lib/voice/viParser.dart
 new file mode 100644
-index 0000000..5f1aa0e
+index 0000000..fcf850e
 --- /dev/null
 +++ b/budget/lib/voice/viParser.dart
 @@ -0,0 +1,665 @@
@@ -1092,8 +1092,8 @@ index 0000000..5f1aa0e
 +      // không dấu: "thuong/luong" đứng một mình dễ nhầm (thường, lượng) nên cần chữ đi kèm
 +      : RegExp(r'\b(' + viStrip(incomeWords).replaceAll('|luong|', '|tien luong|luong thang|').replaceAll('|thuong|', '|thuong tet|thuong cuoi nam|') + r')\b');
 +  final startRe = accented
-+      ? RegExp(r'^(?:(?:tôi|tui|mình|em|anh|chị)\s+)?(?:vừa\s+|đã\s+|mới\s+)?(?:nhận|thu)(?![\p{L}])', unicode: true)
-+      : RegExp(r'^(?:(?:toi|tui|minh|em|anh|chi)\s+)?(?:vua\s+|da\s+|moi\s+)?(?:nhan|thu)\b');
++      ? RegExp(r'^(?:(?:tôi|tui|mình|em|anh|chị)\s+)?(?:vừa\s+|đã\s+|mới\s+)?(?:nhận|được|thu|thêm)(?![\p{L}])(?!\s+(?:giảm|khuyến mãi|free|miễn))', unicode: true)
++      : RegExp(r'^(?:(?:toi|tui|minh|em|anh|chi)\s+)?(?:vua\s+|da\s+|moi\s+)?(?:nhan|duoc|thu|them)\b(?!\s+(?:giam|khuyen mai|free|mien))');
 +  bool income = incomeRe.hasMatch(accented ? lo : so) || startRe.hasMatch(accented ? lo : so);
 +  // "trả lương", "đóng tiền lãi"… là chi
 +  // "mẹ cho 500k", "anh Hai cho tui 200k" (người khác cho mình); "được lì xì"
