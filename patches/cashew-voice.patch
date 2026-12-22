@@ -81,7 +81,7 @@ index 7ff9796..941142e 100644
  				PROVISIONING_PROFILE_SPECIFIER = "";
  				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
 diff --git a/budget/ios/Runner/AppDelegate.swift b/budget/ios/Runner/AppDelegate.swift
-index 9580440..1558307 100644
+index 9580440..81f112a 100644
 --- a/budget/ios/Runner/AppDelegate.swift
 +++ b/budget/ios/Runner/AppDelegate.swift
 @@ -2,6 +2,9 @@ import UIKit
@@ -106,7 +106,7 @@ index 9580440..1558307 100644
      // Retrieve the link from parameters
      if let url = AppLinks.shared.getLink(launchOptions: launchOptions) {
        // We have a link, propagate it to your Flutter app or not
-@@ -29,4 +37,230 @@ import app_links
+@@ -29,4 +37,257 @@ import app_links
      
      return super.application(application, didFinishLaunchingWithOptions: launchOptions)
    }
@@ -134,7 +134,7 @@ index 9580440..1558307 100644
 +class VoiceBridge: NSObject {
 +  static let shared = VoiceBridge()
 +  private var channel: FlutterMethodChannel?
-+  private let audioEngine = AVAudioEngine()
++  private var audioEngine = AVAudioEngine()
 +  private var request: SFSpeechAudioBufferRecognitionRequest?
 +  private var task: SFSpeechRecognitionTask?
 +  private var recognizer: SFSpeechRecognizer?
@@ -185,11 +185,33 @@ index 9580440..1558307 100644
 +            guard granted else {
 +              result(FlutterError(code: "mic-denied", message: "Chưa cho phép dùng Micro", details: nil)); return
 +            }
-+            do { try self.startRecognition(locale: locale); result(true) }
-+            catch { result(FlutterError(code: "start", message: error.localizedDescription, details: nil)) }
++            self.startWhenActive(locale: locale, tries: 0, result: result)
 +          }
 +        }
 +      }
++    }
++  }
++
++  // Mở app bằng gõ lưng máy / link: micro chỉ dùng được khi app đã thật sự ở trước màn hình.
++  // Chờ app active (tối đa ~3 giây) rồi mới bật, và thử lại một lần nếu micro chưa sẵn sàng.
++  private func startWhenActive(locale: String, tries: Int, result: @escaping FlutterResult) {
++    if UIApplication.shared.applicationState != .active && tries < 12 {
++      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
++        self.startWhenActive(locale: locale, tries: tries + 1, result: result)
++      }
++      return
++    }
++    do {
++      try startRecognition(locale: locale)
++      result(true)
++    } catch let e as NSError where e.domain == "voice" && e.code == 2 && tries < 100 {
++      // micro chưa sẵn sàng: đợi chút rồi thử lại một lần
++      DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
++        do { try self.startRecognition(locale: locale); result(true) }
++        catch { result(FlutterError(code: "start", message: error.localizedDescription, details: nil)) }
++      }
++    } catch {
++      result(FlutterError(code: "start", message: error.localizedDescription, details: nil))
 +    }
 +  }
 +
@@ -209,10 +231,15 @@ index 9580440..1558307 100644
 +    req.shouldReportPartialResults = true
 +    if #available(iOS 16.0, *) { req.addsPunctuation = false }
 +    request = req
++    // Máy ghi âm mới mỗi lần, để định dạng micro khớp phần cứng hiện tại
++    // (đổi tai nghe/Bluetooth, app vừa mở từ nền…). Lệch định dạng làm installTap văng app.
++    audioEngine = AVAudioEngine()
 +    let input = audioEngine.inputNode
-+    let format = input.outputFormat(forBus: 0)
++    let hw = input.inputFormat(forBus: 0)
++    let out = input.outputFormat(forBus: 0)
++    let format = (out.sampleRate == hw.sampleRate && out.channelCount == hw.channelCount) ? out : hw
 +    // Micro đang bị app khác giữ (gọi điện, làm camera cho Mac...) → báo lỗi thay vì để app tắt ngang
-+    guard format.sampleRate > 0 && format.channelCount > 0 else {
++    guard format.sampleRate > 0 && format.channelCount > 0 && session.isInputAvailable else {
 +      try? session.setActive(false, options: .notifyOthersOnDeactivation)
 +      throw NSError(domain: "voice", code: 2, userInfo: [NSLocalizedDescriptionKey: "Micro đang bận (đang gọi điện hoặc app khác đang dùng). Thử lại sau."])
 +    }
