@@ -9,6 +9,10 @@ on:
       notes:
         description: 'Ghi chú cho bản mới'
         required: false
+      runner:
+        description: 'Máy build (macos-26 hoặc macos-15)'
+        required: false
+        default: 'macos-15'
 
 permissions:
   contents: write
@@ -17,7 +21,8 @@ concurrency: build
 
 jobs:
   build:
-    runs-on: macos-26
+    # macos-26 hay hết máy; macos-15 (Xcode 16) thường rảnh hơn
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
