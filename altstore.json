@@ -30,7 +30,7 @@
           "version": "5.5.7",
           "buildVersion": "423",
           "date": "2026-12-22T16:28:54Z",
-          "localizedDescription": "Build trên macos-15 vì macos-26 hay hết máy",
+          "localizedDescription": "Sửa văng khi gõ lưng máy mở app (lúc bật micro).",
           "downloadURL": "https://github.com/pnitn456-ops/cashew-voice/releases/download/b423/CashewVoice.ipa",
           "size": 28423155,
           "minOSVersion": "13.0"
